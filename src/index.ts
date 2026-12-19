@@ -14,7 +14,13 @@ import {
 import { createDelivery, type DeliveryController } from "./delivery.js";
 import { createSyncSource } from "./events/sync-source.js";
 import { createMatrixClient, MatrixError } from "./matrix/client.js";
-import { errorText, logError, redact, registerSecret } from "./log.js";
+import {
+  errorText,
+  logError,
+  logSingleLine,
+  redact,
+  registerSecret,
+} from "./log.js";
 import { createPush } from "./push/channel.js";
 import { buildServer } from "./server.js";
 import { localpartOf, Session, sessionAddress } from "./session.js";
@@ -85,6 +91,14 @@ function startupFailureText(
   return redact(message, [token]);
 }
 
+/** Record and report a startup failure once, using the same safe text for both. */
+function recordStartupError(session: Session, message: string): void {
+  if (session.startupError !== undefined) {
+    return;
+  }
+  session.startupError = logSingleLine(message);
+}
+
 async function runMatrixStartup(
   session: Session,
   config: Config,
@@ -119,11 +133,14 @@ async function runMatrixStartup(
     return true;
   } catch (error) {
     if (!shutdownSignal.aborted) {
-      session.startupError = startupFailureText(
-        error,
-        timeoutController.signal.aborted,
-        timeoutMs,
-        config.accessToken,
+      recordStartupError(
+        session,
+        startupFailureText(
+          error,
+          timeoutController.signal.aborted,
+          timeoutMs,
+          config.accessToken,
+        ),
       );
     }
     return false;
@@ -160,9 +177,12 @@ export async function main(options: MainOptions = {}): Promise<void> {
     const reason = error instanceof ConfigError
       ? error.message
       : `Unexpected configuration error: ${errorText(error)}`;
-    session.startupError = redact(`Configuration error: ${reason}`, [
-      env.MATRIX_ACCESS_TOKEN ?? "",
-    ]);
+    recordStartupError(
+      session,
+      redact(`Configuration error: ${reason}`, [
+        env.MATRIX_ACCESS_TOKEN ?? "",
+      ]),
+    );
     // Capability depends on a valid name even when another setting is invalid.
     try {
       session.sessionName = parseSessionName(env.MATRIX_SESSION_NAME);

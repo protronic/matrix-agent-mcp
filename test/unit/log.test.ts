@@ -5,6 +5,7 @@ import {
   redactValue,
   registerSecret,
   log,
+  logSingleLine,
 } from "../../src/log.js";
 
 const TOKEN = "syt_SECRET_TOKEN_do_not_leak_123";
@@ -58,6 +59,19 @@ describe("log redaction", () => {
     log(`failed with ${TOKEN}`);
 
     expect(stderr).toHaveBeenCalledWith("failed with [redacted]\n");
+    expect(stdout).not.toHaveBeenCalled();
+  });
+
+  it("writes and returns the same redacted text as exactly one line", () => {
+    registerSecret(TOKEN);
+    const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    const stdout = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+
+    const line = logSingleLine(`  first line ${TOKEN}\nsecond\tline  `);
+
+    expect(line).toBe("first line [redacted] second line");
+    expect(stderr).toHaveBeenCalledTimes(1);
+    expect(stderr).toHaveBeenCalledWith("first line [redacted] second line\n");
     expect(stdout).not.toHaveBeenCalled();
   });
 });

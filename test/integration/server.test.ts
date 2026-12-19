@@ -363,6 +363,33 @@ describe("built MCP stdio server", () => {
     await assertTokenHygiene(running, TOKEN, { whoami: "absent" });
   });
 
+  it("writes exactly one safe stderr line for a rejected token and keeps stdout JSON-RPC", async () => {
+    await expectDirectStartupFailure(
+      matrixEnv({ MATRIX_ACCESS_TOKEN: WRONG_TOKEN }),
+      WRONG_TOKEN,
+      ["rejected the access token", "HTTP 401"],
+    );
+  });
+
+  it("writes exactly one safe stderr line for an unreachable homeserver and keeps stdout JSON-RPC", async () => {
+    const unreachableUrl = homeserver.baseUrl;
+    await homeserver.close();
+
+    await expectDirectStartupFailure(
+      matrixEnv({ MATRIX_HOMESERVER_URL: unreachableUrl }),
+      TOKEN,
+      ["Homeserver not reachable", "NETWORK_ERROR"],
+    );
+  });
+
+  it("writes exactly one safe stderr line for invalid configuration and keeps stdout JSON-RPC", async () => {
+    await expectDirectStartupFailure(
+      matrixEnv({ MATRIX_HOMESERVER_URL: "not a valid URL" }),
+      TOKEN,
+      ["Configuration error:", "MATRIX_HOMESERVER_URL"],
+    );
+  });
+
   it("writes only newline-delimited JSON-RPC messages to stdout while a channel notification arrives", async () => {
     const roomId = homeserver.createRoom({
       roomId: "!stdout:mock.test",
@@ -512,7 +539,7 @@ describe("built MCP stdio server", () => {
       .toEqual({ code: 0, signal: null });
     await reader.finish();
     expect(direct.errors).toEqual([]);
-    expect(direct.stderrText()).not.toContain(TOKEN);
+    expect(direct.stderrText()).toBe("");
   });
 });
 
@@ -679,6 +706,54 @@ async function expectStartupFailure(
   expect(running.transport.pid).not.toBeNull();
 }
 
+async function expectDirectStartupFailure(
+  env: Record<string, string | undefined>,
+  token: string,
+  reasons: string[],
+): Promise<void> {
+  const direct = spawnDirect(env);
+  const reader = await initializeDirect(direct);
+  await writeJson(direct, {
+    jsonrpc: "2.0",
+    id: 2,
+    method: "tools/call",
+    params: { name: "matrix_status", arguments: {} },
+  });
+  const response = await within(
+    reader.next(),
+    5_000,
+    "timed out waiting for matrix_status after startup failure",
+  );
+  expect(response).toMatchObject({ jsonrpc: "2.0", id: 2 });
+  const result = response.result as ToolResultView;
+  const startupError = result.structuredContent?.error;
+  if (typeof startupError !== "string" || startupError.trim().length === 0) {
+    throw new Error("matrix_status did not return a non-empty startup error");
+  }
+  expect(result.isError).toBe(true);
+  expect(textOf(result)).toContain(startupError);
+  for (const reason of reasons) {
+    expect(startupError).toContain(reason);
+  }
+
+  direct.child.stdin.end();
+  expect(await within(direct.closed, PROCESS_EXIT_TIMEOUT_MS, "child did not exit after stdin closed"))
+    .toEqual({ code: 0, signal: null });
+  const messages = await reader.finish();
+
+  // Evaluate stderr only after process shutdown so late diagnostics are included.
+  expect(direct.stderrText().split("\n")).toEqual([startupError, ""]);
+  expect(direct.stderrText()).not.toContain(token);
+  expect(direct.stderrText()).not.toContain(encodeURIComponent(token));
+  expect(messages.length).toBeGreaterThanOrEqual(2);
+  for (const message of messages) {
+    expect(message).toMatchObject({ jsonrpc: "2.0" });
+  }
+  expect(JSON.stringify(messages)).not.toContain(token);
+  expect(JSON.stringify(messages)).not.toContain(encodeURIComponent(token));
+  expect(direct.errors).toEqual([]);
+}
+
 async function assertTokenHygiene(
   running: RunningClient,
   token: string,
@@ -818,10 +893,9 @@ function createJsonLineReader(direct: DirectProcess): JsonLineReader {
   let cursor = 0;
   const closed = once(readline, "close").then(() => undefined);
   readline.on("line", (line) => {
-    if (line.trim().length > 0) {
-      lines.push(line);
-      lineEvents.emit("line");
-    }
+    // Keep empty lines too: every raw stdout line must be valid JSON-RPC.
+    lines.push(line);
+    lineEvents.emit("line");
   });
 
   const parse = (line: string): Record<string, unknown> => {

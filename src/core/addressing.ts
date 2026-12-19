@@ -1,6 +1,9 @@
 import type { MessageEvent } from "./events.js";
 import { isAllowedSender } from "./senders.js";
 
+export type ReplyTarget = "this_session" | "other_session" | "none";
+export type ReplyTargetState = ReplyTarget | "unknown";
+
 export interface DeliveryContext {
   /** Full ID of the signed-in account, for example "@bot:example.org". */
   userId: string;
@@ -10,8 +13,8 @@ export interface DeliveryContext {
   sessionName?: string;
   allowedSenders: readonly string[];
   attachedRooms: { has(roomId: string): boolean };
-  /** True when the event with this ID was sent by this session. */
-  sentByThisSession(eventId: string): boolean;
+  /** Classification of the reply target, or unknown when it has not been loaded. */
+  replyTarget(eventId: string): ReplyTargetState;
 }
 
 export type DeliveryRule = "session_address" | "account_mention" | "reply";
@@ -131,19 +134,53 @@ function hasPlainLocalpartMention(message: MessageEvent, context: DeliveryContex
   return false;
 }
 
+function realReplyTo(message: MessageEvent): string | undefined {
+  const replyTo = message.replyTo;
+  return replyTo !== undefined && replyTo.length > 0 && !message.replyIsFallback
+    ? replyTo
+    : undefined;
+}
+
+interface AccountMentionEvaluation {
+  mentioned: boolean;
+  needsReplyLookup: boolean;
+}
+
+function evaluateAccountMention(
+  message: MessageEvent,
+  context: DeliveryContext,
+): AccountMentionEvaluation {
+  // An explicit text mention always counts, including on a reply to another
+  // session. Check it before the structured mention so it needs no lookup.
+  if (hasFullUserIdMention(message, context) || hasPlainLocalpartMention(message, context)) {
+    return { mentioned: true, needsReplyLookup: false };
+  }
+  if (!message.mentionedUserIds.includes(context.userId)) {
+    return { mentioned: false, needsReplyLookup: false };
+  }
+
+  const replyTo = realReplyTo(message);
+  if (replyTo === undefined) {
+    return { mentioned: true, needsReplyLookup: false };
+  }
+  const target = context.replyTarget(replyTo);
+  return {
+    // Unknown is provisional: delivery may need to be withdrawn after lookup.
+    mentioned: target !== "other_session",
+    needsReplyLookup: target === "unknown",
+  };
+}
+
 /**
- * Return whether the event content mentions the account. Room attachment is a
- * separate condition for the account_mention delivery rule.
+ * Return whether the event content mentions the account for this session. Room
+ * attachment is a separate condition for the account_mention delivery rule.
+ * A structured mention alone does not count for a real reply to another session.
  */
 export function isAccountMentioned(
   message: MessageEvent,
   context: DeliveryContext,
 ): boolean {
-  return (
-    message.mentionedUserIds.includes(context.userId) ||
-    hasFullUserIdMention(message, context) ||
-    hasPlainLocalpartMention(message, context)
-  );
+  return evaluateAccountMention(message, context).mentioned;
 }
 
 function rejected(reason: RejectReason): DeliveryEvaluation {
@@ -186,21 +223,24 @@ function evaluateDelivery(
   if (hasSessionAddress(message, context, sessionName)) {
     return delivered("session_address");
   }
-  if (
-    isAccountMentioned(message, context) &&
-    context.attachedRooms.has(message.roomId)
-  ) {
-    return delivered("account_mention");
+
+  const accountMention = evaluateAccountMention(message, context);
+  if (accountMention.mentioned && context.attachedRooms.has(message.roomId)) {
+    return {
+      decision: { deliver: true, rule: "account_mention" },
+      needsReplyLookup: accountMention.needsReplyLookup,
+    };
   }
 
-  const replyTo = message.replyTo;
-  if (replyTo !== undefined && replyTo.length > 0 && !message.replyIsFallback) {
-    if (context.sentByThisSession(replyTo)) {
+  const replyTo = realReplyTo(message);
+  if (replyTo !== undefined) {
+    const target = context.replyTarget(replyTo);
+    if (target === "this_session") {
       return delivered("reply");
     }
     return {
       decision: { deliver: false, reason: "not_addressed" },
-      needsReplyLookup: true,
+      needsReplyLookup: target === "unknown",
     };
   }
   return rejected("not_addressed");
@@ -215,8 +255,8 @@ export function decideDelivery(
 
 /**
  * Return whether an eligible non-fallback reply needs its target fetched once.
- * A false sentByThisSession result is the unknown state representable by the
- * DeliveryContext interface; after fetching, the caller can evaluate again.
+ * This includes a structured account mention whose delivery depends on whether
+ * the target belongs to another session. After fetching, evaluate again.
  */
 export function needsReplyLookup(
   message: MessageEvent,

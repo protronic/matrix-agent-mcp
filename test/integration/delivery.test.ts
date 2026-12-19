@@ -91,6 +91,12 @@ function addressed(roomId: string, body: string, sender = ALICE): MatrixEvent {
   return homeserver.postMessage(roomId, sender, body);
 }
 
+function eventLookupIds(): string[] {
+  return homeserver.requests
+    .filter((request) => request.method === "GET" && request.path.includes("/event/"))
+    .map((request) => decodeURIComponent(request.path.slice(request.path.lastIndexOf("/") + 1)));
+}
+
 describe("Matrix delivery over stdio", () => {
   it("delivers plain and threaded messages exactly once with metadata and drains the inbox", async () => {
     const roomId = homeserver.createRoom({
@@ -386,6 +392,87 @@ describe("Matrix delivery over stdio", () => {
       entries.some((entry) => entry.event_id === sentinel.event_id)
     );
     expect(filtered.entries.map((entry) => entry.event_id)).toEqual([sentinel.event_id]);
+  });
+
+  it("keeps structured reply mentions away from an attached other session", async () => {
+    const roomId = room();
+    const web1 = await startClient(homeserver);
+    const web2 = await startClient(homeserver, { MATRIX_SESSION_NAME: "web2" });
+    await Promise.all([waitRunning(web1), waitRunning(web2)]);
+    const attached = await callTool(web1, "matrix_attach", { room_id: roomId });
+    expect(attached.isError).not.toBe(true);
+
+    const sent = await callTool(web2, "matrix_send", {
+      room_id: roomId,
+      text: "question from web2",
+    });
+    const target = dataOf<SendData>(sent).event_id;
+    const replies = ["first answer", "second answer"].map((body) =>
+      homeserver.postMessage(roomId, ALICE, {
+        msgtype: "m.text",
+        body,
+        "m.relates_to": { "m.in_reply_to": { event_id: target } },
+        "m.mentions": { user_ids: [BOT] },
+      })
+    );
+    const sentinel = addressed(roomId, "hello @claude-web1 sentinel");
+
+    const [web2Entries, web1Entries] = await Promise.all([
+      collectUntil(web2, (entries) =>
+        replies.every((reply) => entries.some((entry) => entry.event_id === reply.event_id))
+      ),
+      collectUntil(web1, (entries) =>
+        entries.some((entry) => entry.event_id === sentinel.event_id)
+      ),
+    ]);
+
+    expect(web2Entries.entries.map((entry) => entry.event_id)).toEqual(
+      replies.map((reply) => reply.event_id),
+    );
+    expect(web1Entries.entries.map((entry) => entry.event_id)).toEqual([sentinel.event_id]);
+    // web2 remembers its own send; web1 fetches the shared target once and then
+    // uses the cached other_session result for the second reply.
+    expect(eventLookupIds()).toEqual([target]);
+  });
+
+  it("delivers text, session-address, missing-field, and failed-lookup exceptions", async () => {
+    const roomId = room();
+    const running = await startClient(homeserver);
+    await waitRunning(running);
+    const attached = await callTool(running, "matrix_attach", { room_id: roomId });
+    expect(attached.isError).not.toBe(true);
+
+    const otherTarget = homeserver.postMessage(roomId, BOT, {
+      msgtype: "m.text",
+      body: "other session target",
+      [SESSION_FIELD]: "other",
+    });
+    const noSessionTarget = homeserver.postMessage(roomId, BOT, {
+      msgtype: "m.text",
+      body: "target without a session field",
+    });
+    const missingTarget = "$missing-reply-target";
+    const reply = (body: string, target: string) => homeserver.postMessage(roomId, ALICE, {
+      msgtype: "m.text",
+      body,
+      "m.relates_to": { "m.in_reply_to": { event_id: target } },
+      "m.mentions": { user_ids: [BOT] },
+    });
+    const textReply = reply("text mention @claude", otherTarget.event_id);
+    const addressReply = reply("session address @claude-web1", otherTarget.event_id);
+    const noSessionReply = reply("target has no session", noSessionTarget.event_id);
+    const failedLookupReply = reply("target cannot be loaded", missingTarget);
+
+    const received = await collectUntil(running, (entries) => entries.length >= 4);
+    expect(received.entries.map((entry) => entry.event_id).sort()).toEqual([
+      textReply.event_id,
+      addressReply.event_id,
+      noSessionReply.event_id,
+      failedLookupReply.event_id,
+    ].sort());
+    // Text and session addresses deliver without a lookup. The other two
+    // targets each need one request, including the negative lookup result.
+    expect(eventLookupIds().sort()).toEqual([noSessionTarget.event_id, missingTarget].sort());
   });
 
   it("isolates two same-token instances with a different bot localpart", async () => {

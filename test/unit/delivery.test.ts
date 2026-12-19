@@ -95,6 +95,15 @@ function ownEvent(eventId: string, sessionName = "web"): MatrixEvent {
   };
 }
 
+function mentionedReply(eventId: string, replyTo = "$target", body = "structured reply"): MessageEvent {
+  return message({
+    eventId,
+    body,
+    mentionedUserIds: [BOT],
+    replyTo,
+  });
+}
+
 const controllers: DeliveryController[] = [];
 
 afterEach(async () => {
@@ -286,6 +295,89 @@ describe("delivery message pipeline", () => {
 
     expect(getEvent).toHaveBeenCalledTimes(1);
     expect(session.inbox.size).toBe(0);
+  });
+
+  it("suppresses structured mentions for another session and caches the target", async () => {
+    const getEvent = vi.fn(async () => ownEvent("$target", "other"));
+    const { controller, session } = fixture({
+      client: { getEvent } as unknown as DeliveryClient,
+    });
+    session.attachedRooms.set(ROOM, {});
+
+    await controller.handleEvent(mentionedReply("$reply-1"));
+    await controller.handleEvent(mentionedReply("$reply-2"));
+
+    expect(getEvent).toHaveBeenCalledTimes(1);
+    expect(session.inbox.size).toBe(0);
+  });
+
+  it("delivers structured mentions when the reply target has no session field", async () => {
+    const target = ownEvent("$target", "other");
+    delete target.content[SESSION_FIELD];
+    const getEvent = vi.fn(async () => target);
+    const { controller, session } = fixture({
+      client: { getEvent } as unknown as DeliveryClient,
+    });
+    session.attachedRooms.set(ROOM, {});
+
+    await controller.handleEvent(mentionedReply("$reply-1"));
+    await controller.handleEvent(mentionedReply("$reply-2"));
+
+    expect(getEvent).toHaveBeenCalledTimes(1);
+    expect(session.inbox.drain().entries.map((entry) => entry.event_id)).toEqual([
+      "$reply-1",
+      "$reply-2",
+    ]);
+  });
+
+  it("delivers structured mentions when the reply target has a foreign sender", async () => {
+    const getEvent = vi.fn(async () => ({
+      ...ownEvent("$target", "other"),
+      sender: ALICE,
+    }));
+    const { controller, session } = fixture({
+      client: { getEvent } as unknown as DeliveryClient,
+    });
+    session.attachedRooms.set(ROOM, {});
+
+    await controller.handleEvent(mentionedReply("$reply"));
+
+    expect(session.inbox.size).toBe(1);
+  });
+
+  it("delivers structured mentions after a reply lookup fails and caches the failure", async () => {
+    const getEvent = vi.fn(async () => {
+      throw new MatrixError(`failed for ${TOKEN}`, 500, "M_UNKNOWN");
+    });
+    const { controller, session, log } = fixture({
+      client: { getEvent } as unknown as DeliveryClient,
+    });
+    session.attachedRooms.set(ROOM, {});
+
+    await controller.handleEvent(mentionedReply("$reply-1"));
+    await controller.handleEvent(mentionedReply("$reply-2"));
+
+    expect(getEvent).toHaveBeenCalledTimes(1);
+    expect(session.inbox.drain().entries.map((entry) => entry.event_id)).toEqual([
+      "$reply-1",
+      "$reply-2",
+    ]);
+    expect(log).toHaveBeenCalledWith(expect.stringContaining("Reply lookup failed"));
+    expect(JSON.stringify(log.mock.calls)).not.toContain(TOKEN);
+  });
+
+  it("does not look up a target when text or session addressing already delivers", async () => {
+    const getEvent = vi.fn(async () => ownEvent("$target", "other"));
+    const { controller, session } = fixture({
+      client: { getEvent } as unknown as DeliveryClient,
+    });
+    session.attachedRooms.set(ROOM, {});
+
+    await controller.handleEvent(mentionedReply("$text", "$target", "reply @bot"));
+    await controller.handleEvent(mentionedReply("$address", "$target", "reply @bot-web"));
+
+    expect(getEvent).not.toHaveBeenCalled();
+    expect(session.inbox.size).toBe(2);
   });
 
   it("treats and caches lookup errors as not own without leaking the token", async () => {

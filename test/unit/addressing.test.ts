@@ -37,7 +37,7 @@ function makeContext(overrides: Partial<DeliveryContext> = {}): DeliveryContext 
     sessionName: "web",
     allowedSenders: [SENDER],
     attachedRooms: { has: (roomId) => roomId === ROOM_ID },
-    sentByThisSession: () => false,
+    replyTarget: () => "unknown",
     ...overrides,
   };
 }
@@ -141,9 +141,23 @@ describe("decideDelivery session addresses", () => {
         mentionedUserIds: [USER_ID],
         replyTo: "$own",
       }),
-      makeContext({ sentByThisSession: (eventId) => eventId === "$own" }),
+      makeContext({ replyTarget: (eventId) => eventId === "$own" ? "this_session" : "unknown" }),
       "session_address",
     );
+  });
+
+  it("always honors the session address on a reply to another session", () => {
+    const message = makeMessage({
+      body: "@claude-web",
+      mentionedUserIds: [USER_ID],
+      replyTo: "$other-session",
+    });
+    const context = makeContext({
+      attachedRooms: { has: () => false },
+      replyTarget: () => "other_session",
+    });
+    expectDelivery(message, context, "session_address");
+    expect(needsReplyLookup(message, context)).toBe(false);
   });
 });
 
@@ -228,17 +242,60 @@ describe("decideDelivery account mentions", () => {
     expect(isAccountMentioned(makeMessage({ body: "hello" }), context)).toBe(false);
   });
 
+  it("ignores a structured mention alone for a real reply to another session", () => {
+    const message = makeMessage({
+      mentionedUserIds: [USER_ID],
+      replyTo: "$other-session",
+    });
+    const context = makeContext({ replyTarget: () => "other_session" });
+    expect(isAccountMentioned(message, context)).toBe(false);
+    expectRejection(message, context, "not_addressed");
+    expect(needsReplyLookup(message, context)).toBe(false);
+  });
+
+  it("keeps structured mentions for fallbacks and targets without a session", () => {
+    for (const message of [
+      makeMessage({ mentionedUserIds: [USER_ID] }),
+      makeMessage({
+        mentionedUserIds: [USER_ID],
+        replyTo: "$other-session",
+        replyIsFallback: true,
+      }),
+      makeMessage({ mentionedUserIds: [USER_ID], replyTo: "$no-session" }),
+    ]) {
+      const context = makeContext({
+        replyTarget: () => message.replyIsFallback ? "other_session" : "none",
+      });
+      expect(isAccountMentioned(message, context)).toBe(true);
+      expectDelivery(message, context, "account_mention");
+      expect(needsReplyLookup(message, context)).toBe(false);
+    }
+  });
+
+  it("lets text mentions override a reply to another session without a lookup", () => {
+    for (const body of ["please @claude", `please ${USER_ID}`]) {
+      const message = makeMessage({
+        body,
+        mentionedUserIds: [USER_ID],
+        replyTo: "$other-session",
+      });
+      const context = makeContext({ replyTarget: () => "other_session" });
+      expectDelivery(message, context, "account_mention");
+      expect(needsReplyLookup(message, context)).toBe(false);
+    }
+  });
+
   it("gives an attached account mention priority over a reply", () => {
     const message = makeMessage({ body: "@claude", replyTo: "$own" });
     const context = makeContext({
-      sentByThisSession: (eventId) => eventId === "$own",
+      replyTarget: (eventId) => eventId === "$own" ? "this_session" : "unknown",
     });
     expectDelivery(message, context, "account_mention");
     expectDelivery(
       message,
       makeContext({
         attachedRooms: { has: () => false },
-        sentByThisSession: (eventId) => eventId === "$own",
+        replyTarget: (eventId) => eventId === "$own" ? "this_session" : "unknown",
       }),
       "reply",
     );
@@ -251,7 +308,7 @@ describe("decideDelivery replies", () => {
       makeMessage({ replyTo: "$own" }),
       makeContext({
         attachedRooms: { has: () => false },
-        sentByThisSession: (eventId) => eventId === "$own",
+        replyTarget: (eventId) => eventId === "$own" ? "this_session" : "unknown",
       }),
       "reply",
     );
@@ -260,9 +317,9 @@ describe("decideDelivery replies", () => {
   it("does not count a thread fallback reply", () => {
     let lookupCalled = false;
     const context = makeContext({
-      sentByThisSession: () => {
+      replyTarget: () => {
         lookupCalled = true;
-        return true;
+        return "this_session";
       },
     });
     expectRejection(
@@ -352,7 +409,7 @@ describe("decideDelivery exclusions", () => {
         }),
         makeContext({
           sessionName,
-          sentByThisSession: () => true,
+          replyTarget: () => "this_session",
         }),
         "no_session_name",
       );
@@ -385,7 +442,7 @@ describe("needsReplyLookup", () => {
   it("does not request a lookup when the target is known to be own", () => {
     const message = makeMessage({ replyTo: "$own" });
     const context = makeContext({
-      sentByThisSession: (eventId) => eventId === "$own",
+      replyTarget: (eventId) => eventId === "$own" ? "this_session" : "unknown",
     });
     expect(needsReplyLookup(message, context)).toBe(false);
     expectDelivery(message, context, "reply");
@@ -401,14 +458,23 @@ describe("needsReplyLookup", () => {
     expect(needsReplyLookup(makeMessage(), makeContext())).toBe(false);
   });
 
-  it("does not request a lookup when session or account addressing matches", () => {
+  it("does not request a lookup when session or text addressing matches", () => {
     for (const message of [
       makeMessage({ body: "@claude-web", replyTo: "$unknown" }),
       makeMessage({ body: "@claude", replyTo: "$unknown" }),
-      makeMessage({ mentionedUserIds: [USER_ID], replyTo: "$unknown" }),
+      makeMessage({ body: USER_ID, replyTo: "$unknown" }),
     ]) {
       expect(needsReplyLookup(message, makeContext())).toBe(false);
     }
+  });
+
+  it("requests a lookup when only a structured mention can deliver", () => {
+    const message = makeMessage({
+      mentionedUserIds: [USER_ID],
+      replyTo: "$unknown",
+    });
+    expect(needsReplyLookup(message, makeContext())).toBe(true);
+    expectDelivery(message, makeContext(), "account_mention");
   });
 
   it("requests a lookup when a mention is present but its room is not attached", () => {

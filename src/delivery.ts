@@ -4,6 +4,8 @@ import {
   decideDelivery,
   needsReplyLookup,
   type DeliveryContext,
+  type ReplyTarget,
+  type ReplyTargetState,
 } from "./core/addressing.js";
 import type {
   InviteEvent,
@@ -128,7 +130,7 @@ export function createDelivery(options: DeliveryOptions): DeliveryController {
   );
 
   const deliveredListeners = new Set<DeliveredListener>();
-  const replyCache = new Map<string, boolean>();
+  const replyCache = new Map<string, ReplyTarget>();
   const joinedRooms = new Set<string>();
   const joinsInFlight = new Map<string, Promise<boolean>>();
   let queue: Promise<void> = Promise.resolve();
@@ -182,7 +184,7 @@ export function createDelivery(options: DeliveryOptions): DeliveryController {
     return JSON.stringify([roomId, eventId]);
   }
 
-  function cachedReply(key: string): boolean | undefined {
+  function cachedReply(key: string): ReplyTarget | undefined {
     if (!replyCache.has(key)) {
       return undefined;
     }
@@ -194,9 +196,9 @@ export function createDelivery(options: DeliveryOptions): DeliveryController {
     return value;
   }
 
-  function rememberReply(key: string, ownSessionEvent: boolean): void {
+  function rememberReply(key: string, target: ReplyTarget): void {
     replyCache.delete(key);
-    replyCache.set(key, ownSessionEvent);
+    replyCache.set(key, target);
     while (replyCache.size > replyCacheLimit) {
       const oldest = replyCache.keys().next().value as string | undefined;
       if (oldest === undefined) {
@@ -215,40 +217,47 @@ export function createDelivery(options: DeliveryOptions): DeliveryController {
       ...(session.sessionName ? { sessionName: session.sessionName } : {}),
       allowedSenders: session.allowedSenders,
       attachedRooms: session.attachedRooms,
-      sentByThisSession(eventId: string): boolean {
+      replyTarget(eventId: string): ReplyTargetState {
         if (session.wasSentByThisSession(eventId)) {
-          return true;
+          return "this_session";
         }
-        return key !== undefined && eventId === replyTo && cachedReply(key) === true;
+        if (key !== undefined && eventId === replyTo) {
+          return cachedReply(key) ?? "unknown";
+        }
+        return "unknown";
       },
     };
   }
 
-  function isOwnSessionEvent(event: MatrixEvent, message: MessageEvent): boolean {
+  function classifyReplyEvent(event: MatrixEvent, message: MessageEvent): ReplyTarget {
     const sessionName = session.sessionName;
     if (!sessionName || event.event_id !== message.replyTo) {
-      return false;
+      return "none";
     }
     if (event.room_id !== undefined && event.room_id !== message.roomId) {
-      return false;
+      return "none";
     }
     if (event.sender !== session.userId || typeof event.content !== "object" || event.content === null) {
-      return false;
+      return "none";
     }
-    return event.content[SESSION_FIELD] === sessionName;
+    const targetSession = event.content[SESSION_FIELD];
+    if (typeof targetSession !== "string" || targetSession.length === 0) {
+      return "none";
+    }
+    return targetSession === sessionName ? "this_session" : "other_session";
   }
 
-  async function lookupReply(message: MessageEvent, replyTo: string): Promise<boolean> {
+  async function lookupReply(message: MessageEvent, replyTo: string): Promise<ReplyTarget> {
     try {
       const event = await client.getEvent(message.roomId, replyTo, requestSignal);
-      return isOwnSessionEvent(event, message);
+      return classifyReplyEvent(event, message);
     } catch (error) {
       if (!requestSignal.aborted && !stopped) {
         diagnostic(
           `Reply lookup failed for event ${safeMetadata(replyTo, 200)}; treating it as not own: ${cleanDetail(error)}`,
         );
       }
-      return false;
+      return "none";
     }
   }
 
@@ -324,16 +333,18 @@ export function createDelivery(options: DeliveryOptions): DeliveryController {
     }
 
     const replyTo = message.replyTo;
-    if (!decision.deliver && replyTo && needsReplyLookup(message, context)) {
+    if (replyTo && needsReplyLookup(message, context)) {
       const key = replyKey(message.roomId, replyTo);
       if (cachedReply(key) === undefined) {
-        const ownSessionEvent = await lookupReply(message, replyTo);
+        const target = await lookupReply(message, replyTo);
         if (!requestSignal.aborted && !stopped) {
           // Negative results and lookup failures are cached too, so one target
           // causes at most one request for this delivery instance.
-          rememberReply(key, ownSessionEvent);
+          rememberReply(key, target);
         }
       }
+      // A structured mention can be provisionally deliverable before the lookup;
+      // always evaluate again because another session's target withdraws it.
       decision = decideDelivery(message, contextFor(message));
     }
 

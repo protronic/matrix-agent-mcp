@@ -33,7 +33,7 @@ funktionieren aber.
 Die Doku nennt **keine ausdrückliche Mindestversion von Claude Code für Channels**. Sie beschreibt
 stattdessen die Research Preview, die Anmelde- und Organisationsbedingungen und einzelne
 Laufzeitverhalten. Eine Versionsnummer ist daher hier nicht als belegte Mindestanforderung aufgeführt;
-[Issue 6](https://github.com/protronic/matrix-agent-mcp/issues/6) sieht für die manuelle Abnahme eine
+[Issue #6](https://github.com/protronic/matrix-agent-mcp/issues/6) sieht für die manuelle Abnahme eine
 aktuelle Version vor.
 
 Quellen: [Channels](https://code.claude.com/docs/en/channels.md),
@@ -57,44 +57,46 @@ Das Konto ist beispielsweise `@claude:<server>`. Der Server fragt die Identität
 leitet den Localpart daraus ab; der Kontoname ist nicht fest im Code eingetragen. Mehrere Sitzungen
 können dasselbe Konto mit unterschiedlichen Sitzungsnamen verwenden.
 
-### Konto am Demo-Stack: belegter Stand und offene Punkte
+### Konto am Demo-Stack: am 19.12.2026 geprüfter Weg
 
-Der Demo-Stack verwendet Tuwunel 2.1.1 und Keycloak/OIDC. Sein
-[Plan](https://github.com/protronic/opencloud-compose/blob/feat/matrix-tuwunel/matrix/PLAN.md) und seine
+Der [Plan](https://github.com/protronic/opencloud-compose/blob/feat/matrix-tuwunel/matrix/PLAN.md) und die
 [Tuwunel-Konfiguration](https://github.com/protronic/opencloud-compose/blob/feat/matrix-tuwunel/matrix/tuwunel.yml)
-beschreiben, dass Matrix-Konten beim ersten Login über den Identity Provider entstehen. Die
-Registrierung mit Passwort ist dort standardmäßig deaktiviert; Räume sind unverschlüsselt.
+beschreiben den Demo-Stack mit Tuwunel 2.1.1 und Keycloak/OIDC; Räume sind unverschlüsselt. Für ein
+separates Bot-Konto wurde dort am 19.12.2026 der folgende Weg mit lokalem Passwort geprüft. Keycloak war
+nicht beteiligt, die Registrierung blieb abgeschaltet:
 
-Damit ist **nicht belegt**, wie auf dem unveränderten Demo-Stack ein separates Bot-Konto mit lokalem
-Passwort und einem langfristig verwendbaren Token angelegt wird. Auch die nötige Keycloak-Administration
-und das Zusammenspiel einer lokalen Passwort-Anmeldung mit der OIDC-Konfiguration sind nicht geprüft.
-Diese Punkte sind offen und gehören zur manuellen Abnahme in
-[Issue 6](https://github.com/protronic/matrix-agent-mcp/issues/6). Eine offene Registrierung sollte
-dafür nicht ohne Admin-Entscheidung aktiviert werden.
+1. Ein Administrator des Homeservers schreibt im Admin-Raum `#admins:<server>`:
 
-Allgemein dokumentiert Tuwunel zwei mögliche Verwaltungswege:
+   ```text
+   !admin users create-user <localpart> <passwort>
+   ```
 
-- Die [Legacy-Authentifizierung](https://matrix-construct.github.io/tuwunel/authentication/legacy.html)
-  ist standardmäßig deaktiviert. Passwort-Registrierung benötigt `allow_registration = true`, mindestens
-  eine Bedingung wie einen geheimen `registration_token` oder eine `registration_token_file` und das
-  standardmäßig aktivierte `login_with_password = true`. Admins können im Admin-Raum auch zeitlich oder
-  in der Nutzung begrenzte Registrierungs-Token ausstellen, etwa mit `!admin token issue --once`.
-- Die [Konfiguration](https://matrix-construct.github.io/tuwunel/configuration.html#execute-commandline-flag)
-  beschreibt `--execute "users create_user <localpart>"` als Admin-Befehl beim Start. Die
-  [Implementierung in v2.1.1](https://github.com/matrix-construct/tuwunel/blob/v2.1.1/src/admin/user/create_user.rs)
-  akzeptiert optional ein Passwort; ohne Angabe wird eines erzeugt und in der Admin-Ausgabe genannt.
-  Die Ausgabe und eine Passwortübergabe auf der Kommandozeile sind deshalb besonders zu schützen. Die
-  konkrete Ausführung im Compose-Container ist am Demo-Stack **nicht verifiziert**.
+   Tuwunel antwortete mit `Created user with user_id: @<localpart>:<server>`. Geprüft wurde mit dem
+   Localpart `claude`.
+2. Die Anmeldung mit `m.login.password` funktioniert wie im nächsten Abschnitt beschrieben.
+   `GET /_matrix/client/v3/login` nannte am Demo-Stack die Flows `m.login.password`, `m.login.sso`,
+   `m.login.token` und `m.login.application_service`. Die Antwort auf die Anmeldung enthielt weder
+   `refresh_token` noch `expires_in_ms`; das Token galt dort daher, bis das Gerät abgemeldet oder
+   gelöscht wurde.
+3. Der Anzeigename wurde mit `PUT /_matrix/client/v3/profile/{userId}/displayname` gesetzt.
 
-Tuwunel 2.1.1 bietet in seinen Login-Flows neben `m.login.password` auch
-`m.login.application_service` an. Letzteres erfordert einen Application Service und ist für diesen
-Server nicht vorgesehen.
+Der Befehl mit dem Passwort bleibt im Verlauf des Admin-Raums stehen. Deshalb ist ein zufälliges
+Passwort zu verwenden, das nur für dieses Konto gilt. Der in Tuwunel v2.1.1 dokumentierte Alias des
+Admin-Raums lautet `#admins:<server>`; eine offene Registrierung ist für diesen Weg nicht nötig.
+
+Quellen zum Admin-Weg im Tag `v2.1.1` (Commit
+[`a5cef0c`](https://github.com/matrix-construct/tuwunel/commit/a5cef0cbd84a516c4cc4275891abbadfd352ee6b)):
+[`src/core/config/admin.rs`](https://github.com/matrix-construct/tuwunel/blob/v2.1.1/src/core/config/admin.rs#L12-L19)
+für Alias und Präfix `!admin`,
+[`src/admin/user/mod.rs`](https://github.com/matrix-construct/tuwunel/blob/v2.1.1/src/admin/user/mod.rs#L70-L80)
+für `CreateUser` mit Benutzername und optionalem Passwort sowie
+[`src/main/tests/user_erasure_commands.rs`](https://github.com/matrix-construct/tuwunel/blob/v2.1.1/src/main/tests/user_erasure_commands.rs#L12-L20)
+für die Schreibweise `users create-user`.
 
 ### Token mit `m.login.password` ausstellen
 
-Sofern das Bot-Konto ein lokales Passwort besitzt und dieser Login-Flow aktiviert ist, lautet die
-Matrix-Anmeldung `POST /_matrix/client/v3/login`. Das folgende Beispiel zeigt ausschließlich
-Platzhalter:
+Für das oben angelegte Bot-Konto lautet die am Demo-Stack geprüfte Matrix-Anmeldung
+`POST /_matrix/client/v3/login`. Das folgende Beispiel zeigt ausschließlich Platzhalter:
 
 ```sh
 curl --fail --silent --show-error \
@@ -172,12 +174,14 @@ Ein projektbezogener Eintrag im Repository-Wurzelverzeichnis kann so aussehen:
 }
 ```
 
-Vor dem Start müssen `MATRIX_HOMESERVER_URL`, `MATRIX_ACCESS_TOKEN` und `MATRIX_ALLOWED_SENDERS` in der
-Umgebung von Claude Code gesetzt sein. Für eine zunächst leere Absender-Allowlist wird
-`MATRIX_ALLOWED_SENDERS` ausdrücklich auf einen leeren String gesetzt. `MATRIX_SESSION_NAME` muss je
-Sitzung verschieden sein; das Beispiel verwendet `web1`, wenn die Variable nicht gesetzt ist. Weitere
-optionale Variablen aus der Tabelle werden bei Bedarf ebenfalls im `env`-Block referenziert. Für eine
-eigene CA kommt beispielsweise `"NODE_EXTRA_CA_CERTS": "${NODE_EXTRA_CA_CERTS}"` hinzu.
+Für das erste Beispiel mit lokalem Node müssen `MATRIX_HOMESERVER_URL`, `MATRIX_ACCESS_TOKEN` und
+`MATRIX_ALLOWED_SENDERS` in der Umgebung von Claude Code gesetzt sein. Für eine zunächst leere
+Absender-Allowlist wird `MATRIX_ALLOWED_SENDERS` ausdrücklich auf einen leeren String gesetzt.
+`MATRIX_SESSION_NAME` muss je Sitzung verschieden sein; das Beispiel verwendet `web1`, wenn die Variable
+nicht gesetzt ist. Weitere optionale Variablen aus der Tabelle werden bei Bedarf ebenfalls im `env`-Block
+referenziert. Für eine eigene CA kommt beispielsweise
+`"NODE_EXTRA_CA_CERTS": "${NODE_EXTRA_CA_CERTS}"` hinzu. Die Docker-Variante unten verwendet für
+Homeserver und Token stattdessen eine Env-Datei.
 
 Claude Code ersetzt Variablen in `command`, `args`, `env`, `url` und `headers` in den Formen `${VAR}`
 und `${VAR:-default}`. Ist eine Variable ohne Vorgabe nicht gesetzt, bleibt der unausgewertete Text
@@ -191,6 +195,64 @@ Der Name `matrix` unter `mcpServers` ist wichtig: Er erscheint automatisch als `
 enthält nur eine **Referenz** auf das Token, nicht das Token selbst.
 
 Quelle: [Environment variable expansion in `.mcp.json`](https://code.claude.com/docs/en/mcp.md#environment-variable-expansion-in-mcpjson).
+
+### Start über Docker, wenn Node 24 lokal fehlt
+
+Diese zweite Variante wurde bei der Abnahme am 19.12.2026 geprüft: Start, `whoami` und Ende beim
+Schließen von stdin ohne zurückbleibenden Container. Sie ist keine geprüfte Empfehlung für den
+Dauerbetrieb.
+
+```json
+{
+  "mcpServers": {
+    "matrix": {
+      "command": "docker",
+      "args": [
+        "run", "-i", "--rm", "--init", "--network", "host",
+        "--env-file", "/pfad/zur/bot.env",
+        "-e", "MATRIX_SESSION_NAME", "-e", "MATRIX_ALLOWED_SENDERS",
+        "-v", "/pfad/zum/checkout:/app:ro",
+        "node:24-bookworm", "node", "/app/dist/index.js"
+      ],
+      "env": {
+        "MATRIX_SESSION_NAME": "${MATRIX_SESSION_NAME:-web1}",
+        "MATRIX_ALLOWED_SENDERS": "${MATRIX_ALLOWED_SENDERS}"
+      }
+    }
+  }
+}
+```
+
+Der Checkout muss bereits gebaut sein, damit `dist/index.js` vorhanden ist; der Container führt keinen
+Build aus. Das Volume mountet ihn schreibgeschützt unter `/app`.
+
+- `-i` ohne `-t` hält stdin offen und weist kein Pseudo-TTY zu; stdin und stdout bleiben so die
+  stdio-Verbindung für das MCP-Protokoll.
+- `--env-file` hält das Token aus `.mcp.json` heraus. Das Dateiformat ist zeilenweise `NAME=WERT` oder
+  `NAME` zur Übernahme aus der lokalen Umgebung. Hier enthält die Datei `MATRIX_HOMESERVER_URL` und
+  `MATRIX_ACCESS_TOKEN` als `NAME=WERT`; optional kommt `NODE_EXTRA_CA_CERTS` hinzu. Anführungszeichen
+  werden nicht shellartig ausgewertet, sondern bleiben Teil des Werts. Die Dateirechte sind so zu setzen,
+  dass nur das eigene Konto die Datei lesen kann, beispielsweise mit `chmod 600 /pfad/zur/bot.env`; die
+  Datei ist nicht einzuchecken.
+- `-e NAME` ohne Wert reicht die Variable aus der Umgebung des Docker-CLI-Prozesses durch. Hier stammt
+  sie aus dem `env`-Block, den Claude Code für diesen Start setzt. Ist die Variable dort nicht gesetzt,
+  wird sie auch im Container nicht gesetzt. Für eine zunächst leere Absender-Allowlist wird
+  `MATRIX_ALLOWED_SENDERS` ausdrücklich auf einen leeren String gesetzt; `MATRIX_SESSION_NAME` muss je
+  Sitzung verschieden sein.
+- Für eine eigene CA kommt ein weiterer Mount hinzu, etwa
+  `-v /pfad/zur/ca.pem:/tmp/matrix-ca.pem:ro`. In der Env-Datei steht dann
+  `NODE_EXTRA_CA_CERTS=/tmp/matrix-ca.pem`; der Pfad bezeichnet das Ziel im Container.
+- `--network host` ist nur nötig, wenn der Homeserver ausschließlich über den Docker-Host selbst
+  erreicht werden kann, beispielsweise über dessen Loopback-Adresse. `--rm` entfernt den Container nach
+  dem Ende; `--init` startet einen Init-Prozess als PID 1.
+
+Quellen: [Docker-Referenz zu `-e`, `--env` und `--env-file`](https://docs.docker.com/reference/cli/docker/container/run/#env)
+sowie [Docker CLI, `pkg/kvfile/kvfile.go`, Commit `30b7a3e`](https://github.com/docker/cli/blob/30b7a3e34dddbab588efbadbe9ebc8efe469446d/pkg/kvfile/kvfile.go#L16-L22)
+für die unveränderte Übernahme von Anführungszeichen. Dieselbe Docker-Referenz dokumentiert auch
+[`-i`](https://docs.docker.com/reference/cli/docker/container/run/#interactive),
+[`--rm`](https://docs.docker.com/reference/cli/docker/container/run/#rm),
+[`--init`](https://docs.docker.com/reference/cli/docker/container/run/#init) und
+[`--network`](https://docs.docker.com/reference/cli/docker/container/run/#network).
 
 ## Start mit Channel
 
@@ -209,6 +271,9 @@ MATRIX_SESSION_NAME=web2 claude --dangerously-load-development-channels server:m
 Beim Start wartet der Server höchstens 2 Sekunden (`INITIALIZE_IDENTITY_WAIT_MS` in `src/index.ts`) auf die
 Antwort von `whoami`, damit die `instructions` Adresse und Konto der Sitzung nennen; antwortet der Homeserver
 langsamer oder schlägt die Anmeldung fehl, verweisen die `instructions` stattdessen auf `matrix_status`.
+Schlägt der Start selbst fehl, etwa durch ein falsches Token, einen nicht erreichbaren Homeserver oder eine
+ungültige Konfiguration, schreibt der Server zusätzlich genau eine Zeile mit derselben bereinigten Meldung
+wie `matrix_status` nach stderr; das Token erscheint nicht darin.
 
 Der Development-Schalter funktioniert nur interaktiv. Mit `claude -p` oder über das Agent SDK wird er
 ignoriert und der Channel nicht registriert. Vor dem Öffnen der Sitzung erscheinen die zutreffenden
@@ -251,13 +316,26 @@ bleiben liegen. Danach genügt eine der folgenden Adressierungen:
    `web1` den Text `` `@claude-web1` ``. Die Erkennung ignoriert Groß-/Kleinschreibung und verlangt eine
    Wortgrenze; ein längerer Sitzungsname wird nicht als Teiltreffer gewertet. Für diese Form ist kein
    `matrix_attach` nötig, der Bot muss aber Mitglied des Raums sein.
-2. **Einfache Konto-Erwähnung:** `m.mentions.user_ids`, die vollständige Matrix-ID oder `@<konto>` im
-   Text erreicht die Sitzung nur, wenn der Raum mit `matrix_attach` verbunden wurde. Ohne Verbindung
-   wird eine solche einfache Erwähnung nicht zugestellt. `matrix_attach` verlangt einen Sitzungsnamen
-   und eine bestehende Mitgliedschaft des Bots.
+2. **Einfache Konto-Erwähnung:** Die vollständige Matrix-ID oder `@<konto>` im Text sowie
+   `m.mentions.user_ids` erreichen die Sitzung nur, wenn der Raum mit `matrix_attach` verbunden wurde.
+   Für `m.mentions.user_ids` gilt die Antwort-Ausnahme unten. Ohne Verbindung wird eine solche einfache
+   Erwähnung nicht zugestellt. `matrix_attach` verlangt einen Sitzungsnamen und eine bestehende
+   Mitgliedschaft des Bots.
 3. **Antwort:** Eine echte `m.in_reply_to`-Antwort auf eine Nachricht, die diese Sitzung gesendet hat,
-   wird zugestellt. Antworten auf eine andere Sitzung reichen nicht. Das Sitzungsfeld in gesendeten
-   Ereignissen unterstützt die Zuordnung auch beim Nachschlagen des Antwortziels.
+   wird zugestellt. Allein eine Antwort auf eine andere Sitzung erfüllt diese Bedingung nicht. Das
+   Sitzungsfeld in gesendeten Ereignissen unterstützt die Zuordnung auch beim Nachschlagen des
+   Antwortziels.
+
+**Antwort-Ausnahme für eine andere Sitzung:** Ist eine Nachricht eine echte Antwort (`m.in_reply_to`,
+kein Thread-Fallback) auf ein Ereignis, das dieses Konto mit dem Feld
+`io.github.protronic.agent.session` einer anderen Sitzung gesendet hat, zählt `m.mentions.user_ids`
+allein nicht als einfache Konto-Erwähnung. Element trägt beim Antworten den Absender der beantworteten
+Nachricht in `m.mentions.user_ids` ein; ohne diese Regel bekäme jede verbundene Sitzung die Antwort an
+eine andere Sitzung. Steht die Erwähnung zusätzlich im Text (`@<localpart>` oder vollständige Matrix-ID),
+gilt die einfache Konto-Erwähnung wie bisher einschließlich der erforderlichen Raumverbindung. Die
+Sitzungsadresse `@<localpart>-<name>` wirkt immer. Hat das beantwortete Ereignis kein Sitzungsfeld,
+stammt es nicht vom eigenen Konto oder lässt es sich nicht laden, bleibt es beim bisherigen Verhalten.
+Das Nachschlagen nutzt einen Zwischenspeicher: höchstens eine Anfrage je Antwortziel und Prozess.
 
 Threads ersetzen diese Regeln nicht: Eine Thread-Nachricht muss ebenfalls eine der drei Bedingungen
 erfüllen. Bei Zustellung wird ihre `thread_id` mitgeführt.
@@ -276,7 +354,9 @@ geladen; Dateizugriffsrechte bleiben bei OpenCloud.
 
 Für eine Antwort verwendet `matrix_send` die `room_id` und `event_id` aus der Channel-Nachricht als
 `reply_to`; bei einem Thread kommt dessen `thread_id` hinzu. Der Text wird als Markdown entgegengenommen
-und als Matrix-HTML formatiert; rohes HTML wird nicht als Markup durchgereicht.
+und als Matrix-HTML formatiert; rohes HTML wird nicht als Markup durchgereicht. Clients, die
+`formatted_body` nicht darstellen (derzeit der Chat in OpenCloud), zeigen den Markdown-Quelltext aus
+`body`.
 
 Weil sich Sitzungen ein Konto teilen, beginnt jede gesendete Nachricht standardmäßig sichtbar mit dem
 Sitzungsnamen, etwa `[web1] `. `MATRIX_SESSION_PREFIX=off` schaltet nur diesen sichtbaren Vorsatz ab.
@@ -384,12 +464,21 @@ Rate-Limit und verbundene Räume werden je Prozess geführt.
 
 ### Offene manuelle Abnahme
 
-Die automatisierten Tests verwenden einen nachgebildeten Homeserver. Die echte Abnahme an Tuwunel
-2.1.1 und am Demo-Stack ist in [Issue 6](https://github.com/protronic/matrix-agent-mcp/issues/6)
-noch offen. Das schließt insbesondere die dortige Bot-Konto- und Token-Einrichtung, die realen
-Channel-Dialoge, zwei Sitzungen, Desktop-App, Dateiverweise und Token-Hygiene ein. Auch die Annahme
-des vom Server gesendeten `/sync`-Filters durch Tuwunel ist am echten Server noch nicht geprüft; sie
-war bei der Planung eine Annahme, kein verifizierter Befund.
+Die automatisierten Tests verwenden einen nachgebildeten Homeserver. Am Demo-Stack mit Tuwunel 2.1.1
+sind dagegen bereits 73 Prüfungen auf Protokollebene dokumentiert (Bericht in
+[Issue #6](https://github.com/protronic/matrix-agent-mcp/issues/6)). Geprüft sind Einladungen,
+Adressierung, zwei Sitzungen, Threads, Dateiverweis, Grenzen und das Beenden. Tuwunel 2.1.1 nimmt beide
+Filter `SYNC_FILTER` und `INITIAL_SYNC_FILTER` im Parameter `filter` an: HTTP 200, keine
+Presence-Ereignisse und beim ersten Abgleich keine Timeline-Ereignisse.
+
+Offen bleiben nur die Punkte, die eine echte Claude-Code-Sitzung brauchen:
+
+- die realen Channel-Dialoge und der Channel-Push in einer aktuellen, interaktiven CLI;
+- Werkzeuge und `matrix_inbox` in der Desktop-App sowie das dortige Fehlen eines Push;
+- die Token-Hygiene im Claude-Debug-Protokoll einer echten Sitzung;
+- die Prüfung, dass eine Antwort in Element auf eine Nachricht der zweiten Sitzung nur bei dieser
+  ankommt;
+- der Start über das obige Docker-Beispiel mit einer echten Claude-Code-Sitzung.
 
 ## Entwicklung und Tests
 
@@ -415,5 +504,6 @@ Aufruf einer einzelnen Integrationstestdatei.
   Benachrichtigungen mit Metadaten, mehrere Sitzungen, Betrieb ohne Sitzungsnamen, stdout und die
   Token-Hygiene.
 
-Der Gesamtplan steht in [Issue 1](https://github.com/protronic/matrix-agent-mcp/issues/1), die offene
-Abnahme am echten Stack in [Issue 6](https://github.com/protronic/matrix-agent-mcp/issues/6).
+Der Gesamtplan steht in [Issue 1](https://github.com/protronic/matrix-agent-mcp/issues/1), die
+verbleibende manuelle Abnahme mit einer echten Claude-Code-Sitzung in
+[Issue #6](https://github.com/protronic/matrix-agent-mcp/issues/6).

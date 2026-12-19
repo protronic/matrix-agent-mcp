@@ -86,10 +86,23 @@ export function redactValue(
   return value;
 }
 
+function writeLog(message: string): void {
+  process.stderr.write(message.endsWith("\n") ? message : `${message}\n`);
+}
+
 /** Write one diagnostic message to stderr, never to stdout. */
 export function log(message: string): void {
-  const redacted = redact(message);
-  process.stderr.write(redacted.endsWith("\n") ? redacted : `${redacted}\n`);
+  writeLog(redact(message));
+}
+
+/**
+ * Write exactly one normalized diagnostic line and return the text written.
+ * Redact before and after normalization so whitespace cannot expose a secret.
+ */
+export function logSingleLine(message: string): string {
+  const line = redact(redact(message).trim().replace(/\s+/g, " "));
+  writeLog(line);
+  return line;
 }
 
 /** Format an unknown thrown value without inspecting environment values. */
