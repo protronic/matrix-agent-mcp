@@ -15,6 +15,82 @@ export interface AttachedRoom {
   name?: string;
 }
 
+export interface CachedRoomDetails {
+  name: string;
+  members: Readonly<Record<string, { display_name?: string | null }>>;
+}
+
+interface RoomDetailsCacheEntry {
+  details: CachedRoomDetails;
+  expiresAt: number;
+}
+
+export const ROOM_DETAILS_CACHE_TTL_MS = 45_000;
+export const ROOM_DETAILS_CACHE_MAX_ENTRIES = 100;
+export const SENT_EVENT_HISTORY_LIMIT = 1000;
+
+/** A per-session, bounded TTL/LRU cache for room names and joined members. */
+export class RoomDetailsCache {
+  private readonly entries = new Map<string, RoomDetailsCacheEntry>();
+
+  constructor(
+    private readonly ttlMs = ROOM_DETAILS_CACHE_TTL_MS,
+    private readonly maxEntries = ROOM_DETAILS_CACHE_MAX_ENTRIES,
+    private readonly now: () => number = Date.now,
+  ) {
+    if (!Number.isFinite(ttlMs) || ttlMs <= 0) {
+      throw new Error("Room details cache TTL must be positive");
+    }
+    if (!Number.isInteger(maxEntries) || maxEntries < 1) {
+      throw new Error("Room details cache size must be a positive integer");
+    }
+  }
+
+  get(roomId: string): CachedRoomDetails | undefined {
+    const entry = this.entries.get(roomId);
+    if (!entry) {
+      return undefined;
+    }
+    if (entry.expiresAt <= this.now()) {
+      this.entries.delete(roomId);
+      return undefined;
+    }
+    // Refresh recency without extending the original TTL.
+    this.entries.delete(roomId);
+    this.entries.set(roomId, entry);
+    return entry.details;
+  }
+
+  set(roomId: string, details: CachedRoomDetails): void {
+    this.entries.delete(roomId);
+    this.entries.set(roomId, {
+      details: { name: details.name, members: { ...details.members } },
+      expiresAt: this.now() + this.ttlMs,
+    });
+    while (this.entries.size > this.maxEntries) {
+      const oldest = this.entries.keys().next().value as string | undefined;
+      if (oldest === undefined) {
+        break;
+      }
+      this.entries.delete(oldest);
+    }
+  }
+
+  get size(): number {
+    const now = this.now();
+    for (const [roomId, entry] of this.entries) {
+      if (entry.expiresAt <= now) {
+        this.entries.delete(roomId);
+      }
+    }
+    return this.entries.size;
+  }
+
+  clear(): void {
+    this.entries.clear();
+  }
+}
+
 export interface ReadySession {
   config?: Config;
   client: MatrixClient;
@@ -41,6 +117,7 @@ export interface SessionInit {
   syncStateDetail?: string;
   startupError?: string;
   startupPromise?: Promise<void>;
+  roomDetailsCache?: RoomDetailsCache;
 }
 
 /** An error that can be returned directly as a tool error result. */
@@ -95,6 +172,8 @@ export class Session {
   syncStateDetail?: string;
   startupError?: string;
   startupPromise?: Promise<void>;
+  readonly roomDetailsCache: RoomDetailsCache;
+  private readonly sentEventIds = new Set<string>();
 
   constructor(init: SessionInit = {}) {
     this.config = init.config;
@@ -114,6 +193,27 @@ export class Session {
     this.syncStateDetail = init.syncStateDetail;
     this.startupError = init.startupError;
     this.startupPromise = init.startupPromise;
+    this.roomDetailsCache = init.roomDetailsCache ?? new RoomDetailsCache();
+  }
+
+  /** Remember an event sent by this instance, evicting the oldest IDs first. */
+  rememberSentEvent(eventId: string): void {
+    if (eventId.length === 0) {
+      return;
+    }
+    this.sentEventIds.delete(eventId);
+    this.sentEventIds.add(eventId);
+    while (this.sentEventIds.size > SENT_EVENT_HISTORY_LIMIT) {
+      const oldest = this.sentEventIds.values().next().value as string | undefined;
+      if (oldest === undefined) {
+        break;
+      }
+      this.sentEventIds.delete(oldest);
+    }
+  }
+
+  wasSentByThisSession(eventId: string): boolean {
+    return this.sentEventIds.has(eventId);
   }
 
   /** Populate all configuration-derived fields in one place. */

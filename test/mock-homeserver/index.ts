@@ -46,6 +46,12 @@ export interface MockHomeserver {
     sender: string,
     content: string | Record<string, unknown>,
   ): MatrixEvent;
+  postEvent(
+    roomId: string,
+    type: string,
+    sender: string,
+    content: Record<string, unknown>,
+  ): MatrixEvent;
   events(roomId: string): MatrixEvent[];
   failNext(
     failure: { status: number; errcode?: string; error?: string } | "close",
@@ -250,6 +256,11 @@ class MockHomeserverImpl implements MockHomeserver {
         stateKey: "",
       });
     }
+    if (alias !== undefined) {
+      this.appendEvent(room, "m.room.canonical_alias", { alias }, sender, {
+        stateKey: "",
+      });
+    }
     // Keep join rules as real state so state endpoints and later join calls
     // observe the same room configuration.
     this.appendEvent(
@@ -331,13 +342,20 @@ class MockHomeserverImpl implements MockHomeserver {
     sender: string,
     content: string | Record<string, unknown>,
   ): MatrixEvent {
-    const room = this.requireRoom(roomId);
     const eventContent = typeof content === "string"
       ? { msgtype: "m.text", body: content }
       : content;
-    return cloneEvent(
-      this.appendEvent(room, "m.room.message", eventContent, sender).event,
-    );
+    return this.postEvent(roomId, "m.room.message", sender, eventContent);
+  }
+
+  postEvent(
+    roomId: string,
+    type: string,
+    sender: string,
+    content: Record<string, unknown>,
+  ): MatrixEvent {
+    const room = this.requireRoom(roomId);
+    return cloneEvent(this.appendEvent(room, type, content, sender).event);
   }
 
   events(roomId: string): MatrixEvent[] {

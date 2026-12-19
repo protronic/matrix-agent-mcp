@@ -149,14 +149,22 @@ afterEach(async () => {
 });
 
 describe("built MCP stdio server", () => {
-  it("lists matrix_status with an object input schema", async () => {
+  it("lists all Matrix tools with object input schemas", async () => {
     const running = await startClient(matrixEnv());
 
     const listed = await listTools(running);
     const status = listed.tools.find((tool) => tool.name === "matrix_status");
 
+    expect(listed.tools.map((tool) => tool.name).sort()).toEqual([
+      "matrix_read",
+      "matrix_rooms",
+      "matrix_send",
+      "matrix_status",
+    ]);
+    for (const tool of listed.tools) {
+      expect(tool.inputSchema).toMatchObject({ type: "object" });
+    }
     expect(status).toBeDefined();
-    expect(status?.inputSchema).toMatchObject({ type: "object" });
     expect(running.client.getServerVersion()).toMatchObject({
       name: "matrix-agent-mcp",
       version: "0.1.0",
@@ -251,6 +259,77 @@ describe("built MCP stdio server", () => {
 
     await expectStartupFailure(running, ["rejected the access token", "HTTP 401"]);
     await assertTokenHygiene(running, WRONG_TOKEN, { whoami: "present" });
+  });
+
+  it("returns understandable startup errors from all room tools without leaking the token", async () => {
+    const running = await startClient(matrixEnv({ MATRIX_ACCESS_TOKEN: WRONG_TOKEN }));
+    const calls = [
+      ["matrix_rooms", {}],
+      ["matrix_read", { room_id: "!room:mock.test" }],
+      ["matrix_send", { room_id: "!room:mock.test", text: "hello" }],
+    ] as const;
+
+    for (const [name, args] of calls) {
+      const result = await callTool(running, name, args);
+      expect(result.isError).toBe(true);
+      expect(textOf(result)).toContain("Matrix session is not ready:");
+      expect(textOf(result)).toContain("rejected the access token");
+      expect(textOf(result)).toContain("HTTP 401 M_UNKNOWN_TOKEN");
+      expect(textOf(result)).not.toContain(WRONG_TOKEN);
+    }
+    await assertTokenHygiene(running, WRONG_TOKEN, { whoami: "present" });
+  });
+
+  it("checks token hygiene for success and echoed errors from all room tools", async () => {
+    const roomId = homeserver.createRoom({
+      roomId: "!token-room:mock.test",
+      name: "Token room",
+      members: [USER_ID],
+    });
+    homeserver.postMessage(roomId, USER_ID, "hello");
+    const running = await startClient(matrixEnv({ MATRIX_SESSION_NAME: "web1" }));
+
+    const successes = [
+      ["matrix_rooms", {}],
+      ["matrix_read", { room_id: roomId, limit: 5 }],
+      ["matrix_send", { room_id: roomId, text: "success" }],
+    ] as const;
+    for (const [name, args] of successes) {
+      const result = await callTool(running, name, args);
+      expect(result.isError).not.toBe(true);
+    }
+
+    const failures = [
+      {
+        name: "matrix_rooms",
+        args: {},
+        match: ({ path }: { method: string; path: string }) => path.endsWith("/joined_rooms"),
+      },
+      {
+        name: "matrix_read",
+        args: { room_id: roomId, limit: 5 },
+        match: ({ path }: { method: string; path: string }) => path.endsWith("/messages"),
+      },
+      {
+        name: "matrix_send",
+        args: { room_id: roomId, text: "failure" },
+        match: ({ method, path }: { method: string; path: string }) =>
+          method === "PUT" && path.includes("/send/m.room.message/"),
+      },
+    ];
+    for (const failure of failures) {
+      homeserver.failNext(
+        { status: 500, errcode: "M_UNKNOWN", error: `echoed ${TOKEN}` },
+        { match: failure.match },
+      );
+      const result = await callTool(running, failure.name, failure.args);
+      expect(result.isError).toBe(true);
+      expect(textOf(result)).toContain("HTTP 500 M_UNKNOWN");
+      expect(textOf(result)).toContain("[redacted]");
+      expect(textOf(result)).not.toContain(TOKEN);
+    }
+
+    await assertTokenHygiene(running, TOKEN, { whoami: "present" });
   });
 
   it("keeps serving after the homeserver answers whoami with HTTP 500", async () => {
@@ -463,13 +542,21 @@ async function listTools(running: RunningClient) {
   return await observe(running, running.client.listTools());
 }
 
-async function callStatus(running: RunningClient): Promise<ToolResultView> {
+async function callTool(
+  running: RunningClient,
+  name: string,
+  args: Record<string, unknown>,
+): Promise<ToolResultView> {
   const result = await observe(
     running,
-    running.client.callTool({ name: "matrix_status", arguments: {} }),
+    running.client.callTool({ name, arguments: args }),
   );
   expect(result).toHaveProperty("content");
   return result as ToolResultView;
+}
+
+async function callStatus(running: RunningClient): Promise<ToolResultView> {
+  return await callTool(running, "matrix_status", {});
 }
 
 function textOf(result: ToolResultView): string {

@@ -4,6 +4,8 @@ import { clearRegisteredSecrets } from "../../src/log.js";
 import type { MatrixClient } from "../../src/matrix/types.js";
 import {
   localpartOf,
+  RoomDetailsCache,
+  SENT_EVENT_HISTORY_LIMIT,
   Session,
   SessionNotReadyError,
   sessionAddress,
@@ -81,5 +83,61 @@ describe("session helpers", () => {
     finish?.();
     await waiting;
     expect(completed).toBe(true);
+  });
+});
+
+describe("per-session tool state", () => {
+  it("evicts the oldest remembered sent event IDs at the fixed bound", () => {
+    const session = new Session();
+    for (let index = 0; index < SENT_EVENT_HISTORY_LIMIT + 5; index += 1) {
+      session.rememberSentEvent(`$event-${index}`);
+    }
+
+    expect(session.wasSentByThisSession("$event-0")).toBe(false);
+    expect(session.wasSentByThisSession("$event-4")).toBe(false);
+    expect(session.wasSentByThisSession("$event-5")).toBe(true);
+    expect(session.wasSentByThisSession(`$event-${SENT_EVENT_HISTORY_LIMIT + 4}`)).toBe(true);
+
+    // Re-remembering refreshes recency; the next insert evicts the new oldest.
+    session.rememberSentEvent(`$event-${SENT_EVENT_HISTORY_LIMIT + 4}`);
+    session.rememberSentEvent("$new-event");
+    expect(session.wasSentByThisSession("$event-5")).toBe(false);
+    expect(session.wasSentByThisSession(`$event-${SENT_EVENT_HISTORY_LIMIT + 4}`)).toBe(true);
+    expect(session.wasSentByThisSession("$new-event")).toBe(true);
+  });
+
+  it("does not share sent event IDs or room caches between sessions", () => {
+    const first = new Session();
+    const second = new Session();
+    first.rememberSentEvent("$first");
+    first.roomDetailsCache.set("!room:test", { name: "First", members: {} });
+
+    expect(first.wasSentByThisSession("$first")).toBe(true);
+    expect(second.wasSentByThisSession("$first")).toBe(false);
+    expect(second.roomDetailsCache.get("!room:test")).toBeUndefined();
+  });
+
+  it("expires room details at the TTL", () => {
+    let now = 1000;
+    const cache = new RoomDetailsCache(50, 2, () => now);
+    cache.set("!room:test", { name: "Room", members: {} });
+    now += 49;
+    expect(cache.get("!room:test")?.name).toBe("Room");
+    now += 1;
+    expect(cache.get("!room:test")).toBeUndefined();
+    expect(cache.size).toBe(0);
+  });
+
+  it("bounds room details with LRU eviction", () => {
+    const cache = new RoomDetailsCache(1000, 2, () => 0);
+    cache.set("!a:test", { name: "A", members: {} });
+    cache.set("!b:test", { name: "B", members: {} });
+    expect(cache.get("!a:test")?.name).toBe("A");
+    cache.set("!c:test", { name: "C", members: {} });
+
+    expect(cache.get("!b:test")).toBeUndefined();
+    expect(cache.get("!a:test")?.name).toBe("A");
+    expect(cache.get("!c:test")?.name).toBe("C");
+    expect(cache.size).toBe(2);
   });
 });

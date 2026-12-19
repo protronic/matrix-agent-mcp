@@ -144,6 +144,27 @@ describe("mock homeserver endpoints", () => {
     });
   });
 
+  it("exposes canonical aliases and records arbitrary timeline events", async () => {
+    const aliasResponse = await fetch(
+      api(`/rooms/${encodeURIComponent(roomId)}/state/m.room.canonical_alias/`),
+      { headers: auth() },
+    );
+    expect(aliasResponse.status).toBe(200);
+    expect(await json(aliasResponse)).toEqual({ alias: "#test:mock.test" });
+
+    const encrypted = homeserver.postEvent(roomId, "m.room.encrypted", ALICE, {
+      algorithm: "m.megolm.v1.aes-sha2",
+      ciphertext: "secret",
+    });
+    expect(encrypted).toMatchObject({
+      type: "m.room.encrypted",
+      sender: ALICE,
+      content: { algorithm: "m.megolm.v1.aes-sha2", ciphertext: "secret" },
+    });
+    expect(homeserver.events(roomId).find((event) => event.event_id === encrypted.event_id))
+      .toEqual(encrypted);
+  });
+
   it("lists joined members with their display names", async () => {
     homeserver.addMember(roomId, BOB, "Bob in this room");
     const response = await fetch(

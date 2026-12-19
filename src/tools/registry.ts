@@ -2,6 +2,9 @@ import type { Tool } from "@modelcontextprotocol/sdk/types.js";
 import * as z from "zod";
 import { errorText } from "../log.js";
 import { errorResult, redactToolResult } from "./results.js";
+import { matrixReadTool } from "./read.js";
+import { matrixRoomsTool } from "./rooms.js";
+import { matrixSendTool } from "./send.js";
 import { matrixStatusTool } from "./status.js";
 import type {
   AnyToolDefinition,
@@ -112,7 +115,12 @@ export class ToolRegistry {
 }
 
 /** To add a tool, append its definition to this array literal. */
-export const tools: AnyToolDefinition[] = [matrixStatusTool];
+export const tools: AnyToolDefinition[] = [
+  matrixStatusTool,
+  matrixRoomsTool,
+  matrixReadTool,
+  matrixSendTool,
+];
 
 export function createToolRegistry(
   definitions: Iterable<AnyToolDefinition> = tools,
