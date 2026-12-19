@@ -1,0 +1,44 @@
+name: AI Coding Agent
+
+# Ruft den zentralen Agenten aus protronic/ai-agent auf. Modelle, Limits, Labels und der Ablauf
+# stehen dort und gelten ohne Aenderung an dieser Datei; hier steht nur das Setup dieses Repos.
+# Start: Label ai:claude, ai:claude-opus, ai:mistral, ai:mistral-glm oder ai:mistral-ds am Issue,
+#        Kommentar mit @claude, @claude-opus, @mistral, @mistral-glm oder @mistral-ds im Issue oder Pull Request,
+#        oder "Run workflow" mit Issue-Nummer (ohne Nummer: nur die Labels anlegen bzw. abgleichen).
+# Grosse Auftraege: ai:plan (oder "@claude /plan") legt Sub-Issues an, ai:run arbeitet sie nacheinander ab.
+on:
+  issue_comment:
+    types: [created]
+  issues:
+    types: [labeled]
+  workflow_dispatch:
+    inputs:
+      issue:
+        description: "Issue- oder PR-Nummer (leer = nur Labels anlegen bzw. abgleichen)"
+        type: string
+        default: ""
+      variant:
+        description: "Variante: claude, claude-opus, mistral, mistral-glm oder mistral-ds"
+        type: string
+        default: "claude"
+
+jobs:
+  agent:
+    uses: protronic/ai-agent/.github/workflows/ai-agent.yml@main
+    secrets: inherit
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+      actions: write          # ai:run: startet die naechste Teilaufgabe ("Run workflow")
+    with:
+      issue-number: ${{ inputs.issue }}
+      variant: ${{ inputs.variant }}
+      # --- Setup dieses Repos ---
+      # Node und pnpm wie in den anderen Matrix-Repos von protronic.
+      node-version: "24"
+      setup: |
+        npm install -g --no-audit --no-fund pnpm@11.9.0
+        # Solange es noch kein Lockfile gibt (erste Teilaufgabe), installiert der Agent selbst.
+        if [ -f pnpm-lock.yaml ]; then pnpm install --frozen-lockfile; fi
+        node --version; pnpm --version
