@@ -39,6 +39,15 @@ Plan, Entscheidungen und Stand stehen in Issue #1.
 - `.github/` nicht ändern.
 
 ## Befehle
-Stehen fest, sobald das Grundgerüst da ist. Ziel:
 - Abhängigkeiten: `pnpm install` (im CI `pnpm install --frozen-lockfile`)
-- Build, Typprüfung und Unit-Tests: `pnpm run check`
+- `pnpm run check`: Build → Typprüfung → Tests (`build` → `check:types` → `test`), in dieser
+  Reihenfolge. Integrationstests starten `dist/index.js` und benötigen daher einen vorherigen
+  `pnpm run build`.
+- Einzelschritte: `pnpm run build`, `pnpm run check:types`, `pnpm run test`
+- Eine einzelne Testdatei: `pnpm exec vitest run <Datei>`
+
+### Quelltext
+- `src/config.ts`, `src/log.ts`, `src/session.ts`: Konfiguration, Logging und Sitzung.
+- `src/server.ts`, `src/index.ts`: MCP-Server und Einstiegspunkt.
+- `src/matrix/`, `src/tools/`: Matrix-Zugriff und Werkzeuge; `src/core/` kommt später.
+- `test/mock-homeserver/`, `test/unit/`, `test/integration/`: Mock-Homeserver und Tests.
