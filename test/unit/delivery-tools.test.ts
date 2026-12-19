@@ -228,11 +228,11 @@ describe("send, status, and unauthorized behavior", () => {
       syncStateDetail: "temporary failure",
       connectedRooms: [{ roomId: ROOM, name: "Room" }],
       inboxCount: 1,
-      pushPossible: false,
+      pushPossible: true,
     });
     expect(textOf(result)).toContain("waiting after error (backoff)");
     expect(textOf(result)).toContain("Inbox entries waiting: 1");
-    expect(textOf(result)).toContain("push notifications are not implemented yet");
+    expect(textOf(result)).toContain("Delivered messages are sent as channel push notifications");
   });
 
   it("blocks homeserver tools on 401 but preserves status, inbox, and detach", async () => {

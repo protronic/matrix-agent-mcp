@@ -84,7 +84,7 @@ function normalizeHomeserverUrl(value: string): string {
   return `${parsed.origin}${pathname}${parsed.search}${parsed.hash}`;
 }
 
-function parseSessionName(value: string | undefined): string | undefined {
+export function parseSessionName(value: string | undefined): string | undefined {
   if (value === undefined || value === "") {
     return undefined;
   }

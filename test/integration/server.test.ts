@@ -54,6 +54,7 @@ interface RunningClient {
   transport: StdioClientTransport;
   token: string | undefined;
   outputs: unknown[];
+  notifications: unknown[];
   errors: unknown[];
   stderrText: () => string;
   close: () => Promise<void>;
@@ -73,7 +74,7 @@ interface DirectProcess {
 
 interface JsonLineReader {
   next: () => Promise<Record<string, unknown>>;
-  finish: () => Promise<unknown[]>;
+  finish: () => Promise<Record<string, unknown>[]>;
 }
 
 let homeserver: MockHomeserver;
@@ -189,7 +190,8 @@ describe("built MCP stdio server", () => {
     expect(text).toContain("Sync state: running");
     expect(text).toContain("Connected rooms: none");
     expect(text).toContain("Inbox entries waiting: 0");
-    expect(text).toContain("Push possible: no");
+    expect(text).toContain("Push possible: yes");
+    expect(text).toContain("client has loaded this server as a channel");
     expect(result.structuredContent).toMatchObject({
       homeserver: homeserver.baseUrl,
       userId: USER_ID,
@@ -199,7 +201,7 @@ describe("built MCP stdio server", () => {
       syncState: "running",
       connectedRooms: [],
       inboxCount: 0,
-      pushPossible: false,
+      pushPossible: true,
     });
     await assertTokenHygiene(running, TOKEN, { whoami: "present" });
   });
@@ -219,7 +221,7 @@ describe("built MCP stdio server", () => {
       userId: OTHER_USER_ID,
       sessionName: "ops-2",
       address: "@mistral-ops-2",
-      pushPossible: false,
+      pushPossible: true,
     });
     await assertTokenHygiene(running, OTHER_TOKEN, { whoami: "present" });
   });
@@ -237,6 +239,7 @@ describe("built MCP stdio server", () => {
       sessionName: null,
       address: null,
       pushPossible: false,
+      pushHint: "Set MATRIX_SESSION_NAME to enable message delivery and channel push; without it no messages are delivered and only the tools work.",
     });
     await assertTokenHygiene(running, TOKEN, { whoami: "present" });
   });
@@ -360,26 +363,92 @@ describe("built MCP stdio server", () => {
     await assertTokenHygiene(running, TOKEN, { whoami: "absent" });
   });
 
-  it("writes only newline-delimited JSON-RPC messages to stdout", async () => {
+  it("writes only newline-delimited JSON-RPC messages to stdout while a channel notification arrives", async () => {
+    const roomId = homeserver.createRoom({
+      roomId: "!stdout:mock.test",
+      name: "Stdout room",
+      members: [USER_ID, "@alice:mock.test"],
+    });
     const direct = spawnDirect(matrixEnv({ MATRIX_SESSION_NAME: "web1" }));
     const reader = await initializeDirect(direct);
+    let nextId = 2;
+    const call = async (
+      name: string,
+      args: Record<string, unknown> = {},
+    ): Promise<Record<string, unknown>> => {
+      const id = nextId;
+      nextId += 1;
+      await writeJson(direct, {
+        jsonrpc: "2.0",
+        id,
+        method: "tools/call",
+        params: { name, arguments: args },
+      });
+      while (true) {
+        const message = await within(
+          reader.next(),
+          5_000,
+          `timed out waiting for ${name} response`,
+        );
+        if (message.id === id) {
+          return message;
+        }
+      }
+    };
 
-    await writeJson(direct, {
+    const deadline = Date.now() + 4_000;
+    let syncRunning = false;
+    while (!syncRunning) {
+      const response = await call("matrix_status");
+      expect(response).toMatchObject({ jsonrpc: "2.0" });
+      expect(response).toHaveProperty("result");
+      const result = response.result as {
+        structuredContent?: { syncState?: string };
+      };
+      syncRunning = result.structuredContent?.syncState === "running";
+      if (!syncRunning) {
+        if (Date.now() >= deadline) {
+          throw new Error("timed out waiting for the raw stdio client sync to run");
+        }
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+    }
+
+    const event = homeserver.postMessage(
+      roomId,
+      "@alice:mock.test",
+      "hello @claude-web1 stdout",
+    );
+    const notification = await within(
+      reader.next(),
+      5_000,
+      "timed out waiting for the raw channel notification",
+    );
+    expect(notification).toMatchObject({
       jsonrpc: "2.0",
-      id: 2,
-      method: "tools/call",
-      params: { name: "matrix_status", arguments: {} },
+      method: "notifications/claude/channel",
+      params: {
+        content: "hello @claude-web1 stdout",
+        meta: { event_id: event.event_id, room_id: roomId },
+      },
     });
-    const response = await within(reader.next(), 5_000, "timed out waiting for tools/call response");
-    expect(response).toMatchObject({ jsonrpc: "2.0", id: 2 });
-    expect(response).toHaveProperty("result");
+
+    const inbox = await call("matrix_inbox");
+    const inboxResult = inbox.result as {
+      structuredContent?: { entries?: Array<{ event_id: string }> };
+    };
+    expect(inboxResult.structuredContent?.entries?.map((entry) => entry.event_id))
+      .toContain(event.event_id);
 
     direct.child.stdin.end();
     expect(await within(direct.closed, PROCESS_EXIT_TIMEOUT_MS, "child did not exit after stdin closed"))
       .toEqual({ code: 0, signal: null });
     const messages = await reader.finish();
 
-    expect(messages.length).toBeGreaterThanOrEqual(2);
+    expect(messages.length).toBeGreaterThanOrEqual(4);
+    expect(messages.filter((message) =>
+      message.method === "notifications/claude/channel"
+    )).toHaveLength(1);
     expect(JSON.stringify(messages)).not.toContain(TOKEN);
     expect(direct.stderrText()).not.toContain(TOKEN);
     expect(direct.errors).toEqual([]);
@@ -479,6 +548,10 @@ async function startClient(
     { name: "matrix-agent-integration-test", version: "1.0.0" },
     { capabilities: {} },
   );
+  const notifications: unknown[] = [];
+  client.fallbackNotificationHandler = async (notification) => {
+    notifications.push(notification);
+  };
   let stderr = "";
   let stderrDone: Promise<void> = Promise.resolve();
   const stderrStream = transport.stderr;
@@ -497,6 +570,7 @@ async function startClient(
     transport,
     token: env.MATRIX_ACCESS_TOKEN,
     outputs: [],
+    notifications,
     errors: [],
     stderrText: () => stderr,
     close: () => Promise.resolve(),
@@ -596,6 +670,7 @@ async function expectStartupFailure(
   const text = textOf(result);
   expect(result.isError).toBe(true);
   expect(text).toContain("Matrix status unavailable:");
+  expect(text).toContain("Matrix startup must succeed before message delivery and channel push.");
   expect(result.structuredContent?.pushPossible).toBe(false);
   for (const reason of reasons) {
     expect(text).toContain(reason);
@@ -616,6 +691,7 @@ async function assertTokenHygiene(
   const renderings = [
     running.stderrText(),
     ...running.outputs.map((output) => renderJson(output)),
+    ...running.notifications.map((notification) => renderJson(notification)),
     renderJson(running.client.getServerVersion()),
     renderJson(running.client.getServerCapabilities()),
     renderJson(running.client.getInstructions()),
@@ -738,7 +814,7 @@ function createJsonLineReader(direct: DirectProcess): JsonLineReader {
   readlineInterfaces.add(readline);
   const lineEvents = new EventEmitter();
   const lines: string[] = [];
-  const messages: unknown[] = [];
+  const messages: Record<string, unknown>[] = [];
   let cursor = 0;
   const closed = once(readline, "close").then(() => undefined);
   readline.on("line", (line) => {

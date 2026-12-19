@@ -98,6 +98,19 @@ describe("Inbox", () => {
     ]);
   });
 
+  it("preserves unrelated root messages when a reply has no thread ID", () => {
+    const inbox = new Inbox(3);
+    inbox.add(entry("$target"));
+    inbox.add(entry("$bystander"));
+    inbox.add(entry("$threaded", { thread_id: "$thread" }));
+
+    expect(inbox.removeAnswered({ roomId: ROOM_ID, replyTo: "$target" })).toBe(1);
+    expect(inbox.drain().entries.map((item) => item.event_id)).toEqual([
+      "$bystander",
+      "$threaded",
+    ]);
+  });
+
   it("does not remove a reply target from another room", () => {
     const inbox = new Inbox(2);
     inbox.add(entry("$waiting", { thread_id: "$waiting-thread" }));
@@ -147,15 +160,17 @@ describe("Inbox", () => {
     expect(inbox.drain().entries.map((item) => item.event_id)).toEqual(["$waiting"]);
   });
 
-  it("treats two undefined thread IDs as equal", () => {
+  it("does not treat two missing thread IDs as the same thread", () => {
     const inbox = new Inbox(4);
     inbox.add(entry("$first"));
     inbox.add(entry("$second"));
     inbox.add(entry("$threaded", { thread_id: "$thread" }));
     inbox.add(entry("$other-room", { room_id: OTHER_ROOM_ID }));
 
-    expect(inbox.removeAnswered({ roomId: ROOM_ID })).toBe(2);
+    expect(inbox.removeAnswered({ roomId: ROOM_ID })).toBe(0);
     expect(inbox.drain().entries.map((item) => item.event_id)).toEqual([
+      "$first",
+      "$second",
       "$threaded",
       "$other-room",
     ]);

@@ -16,8 +16,12 @@ export const matrixSendInputSchema = z.object({
     (value) => value.trim().length > 0,
     "text must not be empty or whitespace",
   ).describe(`Message text; maximum ${DEFAULT_MAX_TEXT_LENGTH} characters`),
-  reply_to: eventIdSchema.optional().describe("Optional event ID to reply to"),
-  thread_id: eventIdSchema.optional().describe("Optional thread event ID"),
+  reply_to: eventIdSchema.optional().describe(
+    "Optional event ID to reply to; copy event_id from a pushed message",
+  ),
+  thread_id: eventIdSchema.optional().describe(
+    "Optional thread event ID; copy thread_id from a pushed message when present",
+  ),
 }).strict();
 
 export const matrixSendOutputSchema = z.object({
@@ -103,7 +107,7 @@ export async function handleMatrixSend(
 export const matrixSendTool: ToolDefinition<MatrixSendArgs> = {
   name: "matrix_send",
   description:
-    `Send a Matrix room message with optional reply and thread relations. Requires a room ID beginning with '!', not an alias; message text is limited to ${DEFAULT_MAX_TEXT_LENGTH} characters.`,
+    `Send a Matrix room message with optional reply and thread relations. To answer a pushed message, use its room_id, set reply_to to its event_id, and pass thread_id when present. Answered queued entries are removed after a successful send to prevent duplicate handling. Requires a room ID beginning with '!', not an alias; message text is limited to ${DEFAULT_MAX_TEXT_LENGTH} characters.`,
   inputSchema: matrixSendInputSchema,
   outputSchema: matrixSendOutputSchema,
   handler: handleMatrixSend,

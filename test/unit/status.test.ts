@@ -70,26 +70,27 @@ describe("matrix_status", () => {
       connectedRooms: [],
       inboxCount: 0,
       pushPossible: false,
+      pushHint: "Set MATRIX_SESSION_NAME to enable message delivery and channel push; without it no messages are delivered and only the tools work.",
     });
     expect(JSON.stringify(result)).not.toContain(TOKEN);
   });
 
-  it("derives the address and describes inbox polling without claiming push", async () => {
+  it("derives the address and describes conditional channel push", async () => {
     const result = await handleMatrixStatus({}, context(readySession("work")));
     expect(textOf(result)).toContain("Address: @mistral-work");
-    expect(textOf(result)).toContain("Push possible: no");
-    expect(textOf(result)).toContain("push notifications are not implemented yet");
+    expect(textOf(result)).toContain("Push possible: yes");
     expect(result.structuredContent).toMatchObject({
       sessionName: "work",
       address: "@mistral-work",
       inboxCount: 0,
-      pushPossible: false,
+      pushPossible: true,
+      pushHint: "Delivered messages are sent as channel push notifications if the client has loaded this server as a channel; the server cannot detect this, so poll matrix_inbox otherwise.",
     });
   });
 
   it("returns an isError result with the startup reason and known settings", async () => {
     const session = new Session({
-      config: config(),
+      config: config("work"),
       startupError: `whoami failed for ${TOKEN}`,
     });
     const result = await handleMatrixStatus({}, context(session));
@@ -99,7 +100,9 @@ describe("matrix_status", () => {
     expect(textOf(result)).toContain("Homeserver: https://matrix.example.org");
     expect(result.structuredContent).toMatchObject({
       homeserver: "https://matrix.example.org",
+      sessionName: "work",
       pushPossible: false,
+      pushHint: "Matrix startup must succeed before message delivery and channel push.",
     });
     expect(JSON.stringify(result)).not.toContain(TOKEN);
   });

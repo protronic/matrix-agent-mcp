@@ -26,7 +26,7 @@ export interface MatrixStatusData {
   syncStateDetail?: string;
   connectedRooms: StatusRoom[];
   inboxCount: number;
-  /** Reserved for the later push subtask; currently always false. */
+  /** Whether message delivery and channel push are configured and startup succeeded. */
   pushPossible: boolean;
   pushHint: string;
   error?: string;
@@ -68,11 +68,11 @@ function roomsOf(session: Session): StatusRoom[] {
 
 function pushHint(sessionName: string | null, startingFailed: boolean): string {
   if (startingFailed) {
-    return "Matrix startup must succeed before delivery; push notifications are not implemented yet.";
+    return "Matrix startup must succeed before message delivery and channel push.";
   }
   return sessionName
-    ? "Delivered messages wait in matrix_inbox; push notifications are not implemented yet."
-    : "Set MATRIX_SESSION_NAME to enable message delivery; poll matrix_inbox. Push notifications are not implemented yet.";
+    ? "Delivered messages are sent as channel push notifications if the client has loaded this server as a channel; the server cannot detect this, so poll matrix_inbox otherwise."
+    : "Set MATRIX_SESSION_NAME to enable message delivery and channel push; without it no messages are delivered and only the tools work.";
 }
 
 /** Build the structured success view from a verified ready snapshot. */
@@ -93,7 +93,7 @@ export function statusDataForReady(
       : { syncStateDetail: session.syncStateDetail }),
     connectedRooms: roomsOf(session),
     inboxCount: session.inbox.size,
-    pushPossible: false,
+    pushPossible: sessionName !== null,
     pushHint: pushHint(sessionName, false),
   };
 }

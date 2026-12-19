@@ -1,8 +1,3 @@
-import { existsSync } from "node:fs";
-import { fileURLToPath } from "node:url";
-
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import {
   afterEach,
   beforeAll,
@@ -15,90 +10,48 @@ import {
 import { SESSION_FIELD } from "../../src/core/message-content.js";
 import type { MatrixEvent } from "../../src/matrix/types.js";
 import {
+  assertBuiltServer,
+  assertTokenHygiene,
+  callTool,
+  channelMeta,
+  channelNotifications,
+  closeAllClients,
+  collectUntil,
+  dataOf,
+  EXIT_TIMEOUT_MS,
+  expectChannelNotification,
+  isSyncRequest,
+  poll,
+  startClient,
+  syncRequestCount,
+  TEST_ALICE as ALICE,
+  TEST_ALICE_TOKEN as ALICE_TOKEN,
+  TEST_BOT as BOT,
+  TEST_MALLORY as MALLORY,
+  TEST_MALLORY_TOKEN as MALLORY_TOKEN,
+  TEST_MISTRAL as MISTRAL,
+  TEST_MISTRAL_TOKEN as MISTRAL_TOKEN,
+  TEST_TOKEN as TOKEN,
+  textOf,
+  waitForEventNotification,
+  waitForRoom,
+  waitForStderr,
+  waitForStatus,
+  waitInboxCount,
+  waitRunning,
+  type InboxData,
+  type RoomsData,
+  type SendData,
+} from "./helpers.js";
+import {
   startMockHomeserver,
   type MockHomeserver,
 } from "../mock-homeserver/index.js";
 
-const DIST_ENTRY = fileURLToPath(new URL("../../dist/index.js", import.meta.url));
-const BOT = "@claude:mock.test";
-const MISTRAL = "@mistral:mock.test";
-const ALICE = "@alice:mock.test";
-const MALLORY = "@mallory:mock.test";
-const TOKEN = "syt_DELIVERY_SECRET_TOKEN_do_not_leak_0123456789";
-const MISTRAL_TOKEN = "syt_MISTRAL_DELIVERY_SECRET_do_not_leak_0123456789";
-const ALICE_TOKEN = "syt_ALICE_DELIVERY_TOKEN_0123456789";
-const MALLORY_TOKEN = "syt_MALLORY_DELIVERY_TOKEN_0123456789";
-const EXIT_TIMEOUT_MS = 3_000;
-const POLL_TIMEOUT_MS = 4_000;
-
-interface ToolResultView {
-  content: Array<{ type: string; text?: string }>;
-  structuredContent?: Record<string, unknown>;
-  isError?: boolean;
-  [key: string]: unknown;
-}
-
-interface RunningClient {
-  client: Client;
-  transport: StdioClientTransport;
-  stderrText: () => string;
-  outputs: string[];
-  errors: unknown[];
-  close: () => Promise<void>;
-}
-
-interface InboxEntryView {
-  event_id: string;
-  room_id: string;
-  room_name: string;
-  sender: string;
-  sender_name: string;
-  thread_id?: string;
-  time: string;
-  text: string;
-}
-
-interface InboxData {
-  entries: InboxEntryView[];
-  dropped: number;
-  syncState: string;
-  warning: string;
-  syncWarning?: string;
-}
-
-interface StatusData {
-  syncState: string;
-  syncStateDetail?: string;
-  connectedRooms: Array<{ roomId: string; name?: string }>;
-  inboxCount: number;
-  pushPossible: boolean;
-  [key: string]: unknown;
-}
-
-interface RoomsData {
-  rooms: Array<{
-    roomId: string;
-    name: string;
-    connected: boolean;
-    [key: string]: unknown;
-  }>;
-  warning: string;
-}
-
-interface SendData {
-  event_id: string;
-  room_id: string;
-  thread_id?: string;
-  reply_to?: string;
-}
-
 let homeserver: MockHomeserver;
-const runningClients = new Set<RunningClient>();
 
 beforeAll(() => {
-  if (!existsSync(DIST_ENTRY)) {
-    throw new Error(`Built server entry point is missing at ${DIST_ENTRY}. Run pnpm run build first.`);
-  }
+  assertBuiltServer();
 });
 
 beforeEach(async () => {
@@ -111,14 +64,11 @@ beforeEach(async () => {
 
 afterEach(async () => {
   const errors: unknown[] = [];
-  for (const running of runningClients) {
-    try {
-      await running.close();
-    } catch (error) {
-      errors.push(error);
-    }
+  try {
+    await closeAllClients();
+  } catch (error) {
+    errors.push(error);
   }
-  runningClients.clear();
   try {
     await homeserver?.close();
   } catch (error) {
@@ -128,215 +78,6 @@ afterEach(async () => {
     throw new AggregateError(errors, "Delivery integration test cleanup failed");
   }
 });
-
-function definedEnv(values: Record<string, string | undefined>): Record<string, string> {
-  return Object.fromEntries(
-    Object.entries(values).filter((entry): entry is [string, string] => entry[1] !== undefined),
-  );
-}
-
-async function startClient(
-  overrides: Record<string, string | undefined> = {},
-): Promise<RunningClient> {
-  const transport = new StdioClientTransport({
-    command: process.execPath,
-    args: [DIST_ENTRY],
-    env: definedEnv({
-      MATRIX_HOMESERVER_URL: homeserver.baseUrl,
-      MATRIX_ACCESS_TOKEN: TOKEN,
-      MATRIX_ALLOWED_SENDERS: ALICE,
-      MATRIX_SESSION_NAME: "web1",
-      MATRIX_SYNC_TIMEOUT_MS: "150",
-      MATRIX_SYNC_BACKOFF_MIN_MS: "20",
-      MATRIX_SYNC_BACKOFF_MAX_MS: "50",
-      ...overrides,
-    }),
-    stderr: "pipe",
-  });
-  const client = new Client(
-    { name: "matrix-delivery-integration-test", version: "1.0.0" },
-    { capabilities: {} },
-  );
-  let stderr = "";
-  let stderrDone: Promise<void> = Promise.resolve();
-  const stderrStream = transport.stderr;
-  if (stderrStream) {
-    stderrDone = new Promise<void>((resolve) => {
-      stderrStream.once("end", resolve);
-      stderrStream.once("close", resolve);
-    });
-    stderrStream.on("data", (chunk: Buffer | string) => {
-      stderr += chunk.toString();
-    });
-  }
-
-  const running: RunningClient = {
-    client,
-    transport,
-    stderrText: () => stderr,
-    outputs: [],
-    errors: [],
-    close: () => Promise.resolve(),
-  };
-  let closePromise: Promise<void> | undefined;
-  running.close = () => {
-    closePromise ??= (async () => {
-      try {
-        await client.close();
-      } finally {
-        try {
-          await transport.close();
-        } finally {
-          await within(stderrDone, EXIT_TIMEOUT_MS, "child stderr did not close");
-        }
-      }
-    })();
-    return closePromise;
-  };
-  client.onerror = (error) => running.errors.push(error);
-  runningClients.add(running);
-  try {
-    await client.connect(transport);
-  } catch (error) {
-    running.errors.push(error);
-    throw error;
-  }
-  return running;
-}
-
-async function callTool(
-  running: RunningClient,
-  name: string,
-  args: Record<string, unknown> = {},
-): Promise<ToolResultView> {
-  try {
-    const result = await running.client.callTool({ name, arguments: args });
-    expect(result).toHaveProperty("content");
-    const view = result as ToolResultView;
-    running.outputs.push(JSON.stringify(view));
-    return view;
-  } catch (error) {
-    running.errors.push(error);
-    throw error;
-  }
-}
-
-function textOf(result: ToolResultView): string {
-  const first = result.content[0];
-  expect(first?.type).toBe("text");
-  expect(first?.text).toEqual(expect.any(String));
-  return first?.text ?? "";
-}
-
-function dataOf<T>(result: ToolResultView): T {
-  expect(result.structuredContent).toBeTypeOf("object");
-  return result.structuredContent as T;
-}
-
-async function within<T>(
-  promise: Promise<T>,
-  timeoutMs: number,
-  message: string,
-): Promise<T> {
-  let timer: NodeJS.Timeout | undefined;
-  const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error(message)), timeoutMs);
-  });
-  try {
-    return await Promise.race([promise, timeout]);
-  } finally {
-    if (timer) {
-      clearTimeout(timer);
-    }
-  }
-}
-
-function shortDelay(): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, 10));
-}
-
-async function poll<T>(
-  operation: () => Promise<T>,
-  predicate: (value: T) => boolean,
-  message: string,
-  timeoutMs = POLL_TIMEOUT_MS,
-): Promise<T> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const value = await operation();
-    if (predicate(value)) {
-      return value;
-    }
-    await shortDelay();
-  }
-  throw new Error(`Timed out: ${message}`);
-}
-
-async function waitForStatus(
-  running: RunningClient,
-  predicate: (data: StatusData) => boolean,
-): Promise<{ result: ToolResultView; data: StatusData }> {
-  return poll(
-    async () => {
-      const result = await callTool(running, "matrix_status");
-      return { result, data: dataOf<StatusData>(result) };
-    },
-    ({ data }) => predicate(data),
-    "matrix_status condition",
-  );
-}
-
-async function waitRunning(running: RunningClient): Promise<void> {
-  await waitForStatus(running, (data) => data.syncState === "running");
-}
-
-async function waitInboxCount(running: RunningClient, count: number): Promise<StatusData> {
-  return (await waitForStatus(running, (data) => data.inboxCount >= count)).data;
-}
-
-async function collectUntil(
-  running: RunningClient,
-  predicate: (entries: InboxEntryView[]) => boolean,
-): Promise<{ entries: InboxEntryView[]; dropped: number }> {
-  const entries: InboxEntryView[] = [];
-  let dropped = 0;
-  const deadline = Date.now() + POLL_TIMEOUT_MS;
-  while (Date.now() < deadline) {
-    const result = await callTool(running, "matrix_inbox");
-    expect(result.isError).not.toBe(true);
-    const data = dataOf<InboxData>(result);
-    entries.push(...data.entries);
-    dropped += data.dropped;
-    if (predicate(entries)) {
-      return { entries, dropped };
-    }
-    await shortDelay();
-  }
-  throw new Error(`Timed out waiting for inbox entries; accumulated ${entries.length}`);
-}
-
-async function waitForRoom(
-  running: RunningClient,
-  roomId: string,
-  present = true,
-): Promise<RoomsData> {
-  return poll(
-    async () => dataOf<RoomsData>(await callTool(running, "matrix_rooms")),
-    (data) => data.rooms.some((room) => room.roomId === roomId) === present,
-    `room ${roomId} membership presence=${present}`,
-  );
-}
-
-async function waitForStderr(
-  running: RunningClient,
-  predicate: (text: string) => boolean,
-): Promise<string> {
-  return poll(
-    async () => running.stderrText(),
-    predicate,
-    "child stderr condition",
-  );
-}
 
 function room(members = [BOT, ALICE], roomId?: string): string {
   return homeserver.createRoom({
@@ -350,24 +91,23 @@ function addressed(roomId: string, body: string, sender = ALICE): MatrixEvent {
   return homeserver.postMessage(roomId, sender, body);
 }
 
-function isSyncRequest({ path }: { method: string; path: string }): boolean {
-  return path.endsWith("/sync");
-}
-
-function syncRequestCount(): number {
-  return homeserver.requests.filter((request) => isSyncRequest(request)).length;
-}
-
 describe("Matrix delivery over stdio", () => {
-  it("delivers an addressed message exactly once and drains the inbox", async () => {
-    const roomId = room();
-    const running = await startClient();
+  it("delivers plain and threaded messages exactly once with metadata and drains the inbox", async () => {
+    const roomId = homeserver.createRoom({
+      name: "  Delivery \n room\u0007  ",
+      members: [BOT, ALICE],
+    });
+    homeserver.addMember(roomId, ALICE, "Alice \n Example\u0007");
+    const running = await startClient(homeserver);
     await waitRunning(running);
     const first = addressed(roomId, "hello @claude-web1 first");
 
-    const received = await collectUntil(running, (entries) =>
-      entries.some((entry) => entry.event_id === first.event_id)
-    );
+    const [received, firstNotification] = await Promise.all([
+      collectUntil(running, (entries) =>
+        entries.some((entry) => entry.event_id === first.event_id)
+      ),
+      waitForEventNotification(running, first.event_id),
+    ]);
     expect(received.entries).toHaveLength(1);
     expect(received.entries[0]).toMatchObject({
       event_id: first.event_id,
@@ -378,19 +118,75 @@ describe("Matrix delivery over stdio", () => {
       time: new Date(first.origin_server_ts).toISOString(),
       text: "hello @claude-web1 first",
     });
+    expect(received.entries[0]).not.toHaveProperty("thread_id");
+    expectChannelNotification(firstNotification, {
+      content: "hello @claude-web1 first",
+      meta: {
+        room_id: roomId,
+        room_name: "Delivery room",
+        sender: ALICE,
+        sender_name: "Alice Example",
+        event_id: first.event_id,
+      },
+    });
     expect(textOf(await callTool(running, "matrix_inbox"))).toContain("No new messages");
 
+    const root = addressed(roomId, "thread root");
+    const threaded = homeserver.postMessage(roomId, ALICE, {
+      msgtype: "m.text",
+      body: "hello @claude-web1 threaded",
+      "m.relates_to": {
+        rel_type: "m.thread",
+        event_id: root.event_id,
+        "m.in_reply_to": { event_id: root.event_id },
+        is_falling_back: true,
+      },
+    });
+    const [threadReceived, threadNotification] = await Promise.all([
+      collectUntil(running, (entries) =>
+        entries.some((entry) => entry.event_id === threaded.event_id)
+      ),
+      waitForEventNotification(running, threaded.event_id),
+    ]);
+    expect(threadReceived.entries).toHaveLength(1);
+    expect(threadReceived.entries[0]).toMatchObject({
+      event_id: threaded.event_id,
+      thread_id: root.event_id,
+      text: "hello @claude-web1 threaded",
+    });
+    expectChannelNotification(threadNotification, {
+      content: "hello @claude-web1 threaded",
+      meta: {
+        room_id: roomId,
+        room_name: "Delivery room",
+        sender: ALICE,
+        sender_name: "Alice Example",
+        event_id: threaded.event_id,
+        thread_id: root.event_id,
+      },
+    });
+
     const sentinel = addressed(roomId, "hello @claude-web1 sentinel");
-    const later = await collectUntil(running, (entries) =>
-      entries.some((entry) => entry.event_id === sentinel.event_id)
-    );
+    const [later] = await Promise.all([
+      collectUntil(running, (entries) =>
+        entries.some((entry) => entry.event_id === sentinel.event_id)
+      ),
+      waitForEventNotification(running, sentinel.event_id),
+    ]);
     expect(later.entries.map((entry) => entry.event_id)).toEqual([sentinel.event_id]);
+    expect(channelNotifications(running).map((notification) =>
+      notification.params?.meta?.event_id
+    )).toEqual([first.event_id, threaded.event_id, sentinel.event_id]);
   });
 
   it("filters old, foreign, unattached, own, notice, edit, and other-session messages", async () => {
-    const roomId = room();
+    const roomId = room([BOT, ALICE, MALLORY]);
     addressed(roomId, "hello @claude-web1 before start");
-    const running = await startClient();
+    const running = await startClient(homeserver, {
+      // Include the bot so the own-message cases reach the own-sender check,
+      // rather than being rejected earlier by the sender allow-list.
+      MATRIX_ALLOWED_SENDERS: `${ALICE},${BOT}`,
+    });
     await waitRunning(running);
 
     addressed(roomId, "hello @claude-web1 foreign", MALLORY);
@@ -422,23 +218,29 @@ describe("Matrix delivery over stdio", () => {
     });
     const sentinel = addressed(roomId, "hello @claude-web1 sentinel");
 
-    const received = await collectUntil(running, (entries) =>
-      entries.some((entry) => entry.event_id === sentinel.event_id)
-    );
+    const [received] = await Promise.all([
+      collectUntil(running, (entries) =>
+        entries.some((entry) => entry.event_id === sentinel.event_id)
+      ),
+      waitForEventNotification(running, sentinel.event_id),
+    ]);
     expect(received.entries.map((entry) => entry.event_id)).toEqual([sentinel.event_id]);
+    expect(channelNotifications(running).map((notification) =>
+      notification.params?.meta?.event_id
+    )).toEqual([sentinel.event_id]);
   });
 
   it("attaches both mention forms, detaches, and reports rooms and inbox count", async () => {
     const roomId = room();
     const privateRoom = room([ALICE], "!private:mock.test");
-    const running = await startClient();
+    const running = await startClient(homeserver);
     await waitRunning(running);
 
     const notMember = await callTool(running, "matrix_attach", { room_id: privateRoom });
     expect(notMember.isError).toBe(true);
     expect(textOf(notMember)).toContain("is not a member");
 
-    const noSession = await startClient({ MATRIX_SESSION_NAME: undefined });
+    const noSession = await startClient(homeserver, { MATRIX_SESSION_NAME: undefined });
     await waitRunning(noSession);
     const noName = await callTool(noSession, "matrix_attach", { room_id: roomId });
     expect(noName.isError).toBe(true);
@@ -455,12 +257,12 @@ describe("Matrix delivery over stdio", () => {
     const again = await callTool(running, "matrix_attach", { room_id: roomId });
     expect(dataOf<Record<string, unknown>>(again)).toMatchObject({ already_attached: true });
 
-    homeserver.postMessage(roomId, ALICE, {
+    const structured = homeserver.postMessage(roomId, ALICE, {
       msgtype: "m.text",
       body: "structured mention",
       "m.mentions": { user_ids: [BOT] },
     });
-    addressed(roomId, "plain @claude mention");
+    const plain = addressed(roomId, "plain @claude mention");
     const status = await waitInboxCount(running, 2);
     expect(status.connectedRooms).toContainEqual({
       roomId,
@@ -470,11 +272,18 @@ describe("Matrix delivery over stdio", () => {
     const rooms = dataOf<RoomsData>(await callTool(running, "matrix_rooms"));
     expect(rooms.rooms.find((candidate) => candidate.roomId === roomId)?.connected).toBe(true);
 
-    const mentions = await collectUntil(running, (entries) => entries.length >= 2);
+    const [mentions] = await Promise.all([
+      collectUntil(running, (entries) => entries.length >= 2),
+      waitForEventNotification(running, structured.event_id),
+      waitForEventNotification(running, plain.event_id),
+    ]);
     expect(mentions.entries.map((entry) => entry.text)).toEqual([
       "structured mention",
       "plain @claude mention",
     ]);
+    expect(channelNotifications(running).map((notification) =>
+      notification.params?.meta?.event_id
+    )).toEqual([structured.event_id, plain.event_id]);
 
     const detached = await callTool(running, "matrix_detach", { room_id: roomId });
     expect(detached.isError).not.toBe(true);
@@ -484,19 +293,26 @@ describe("Matrix delivery over stdio", () => {
       was_attached: false,
     });
 
+    const notificationOffset = channelNotifications(running).length;
     addressed(roomId, "plain @claude after detach");
     const sentinel = addressed(roomId, "hello @claude-web1 sentinel");
-    const afterDetach = await collectUntil(running, (entries) =>
-      entries.some((entry) => entry.event_id === sentinel.event_id)
-    );
+    const [afterDetach] = await Promise.all([
+      collectUntil(running, (entries) =>
+        entries.some((entry) => entry.event_id === sentinel.event_id)
+      ),
+      waitForEventNotification(running, sentinel.event_id),
+    ]);
     expect(afterDetach.entries.map((entry) => entry.event_id)).toEqual([sentinel.event_id]);
+    expect(channelNotifications(running).slice(notificationOffset).map((notification) =>
+      notification.params?.meta?.event_id
+    )).toEqual([sentinel.event_id]);
     const roomsAfter = dataOf<RoomsData>(await callTool(running, "matrix_rooms"));
     expect(roomsAfter.rooms.find((candidate) => candidate.roomId === roomId)?.connected).toBe(false);
   });
 
   it("delivers a real reply to matrix_send but not a thread fallback", async () => {
     const roomId = room();
-    const running = await startClient();
+    const running = await startClient(homeserver);
     await waitRunning(running);
     const sent = await callTool(running, "matrix_send", {
       room_id: roomId,
@@ -533,7 +349,7 @@ describe("Matrix delivery over stdio", () => {
 
   it("uses getEvent for replies after a restart and rejects another session field", async () => {
     const roomId = room();
-    const first = await startClient();
+    const first = await startClient(homeserver);
     await waitRunning(first);
     const sent = await callTool(first, "matrix_send", {
       room_id: roomId,
@@ -542,7 +358,7 @@ describe("Matrix delivery over stdio", () => {
     const sentData = dataOf<SendData>(sent);
     await first.close();
 
-    const restarted = await startClient();
+    const restarted = await startClient(homeserver);
     await waitRunning(restarted);
     const reply = homeserver.postMessage(roomId, ALICE, {
       msgtype: "m.text",
@@ -574,11 +390,11 @@ describe("Matrix delivery over stdio", () => {
 
   it("isolates two same-token instances with a different bot localpart", async () => {
     const roomId = room([MISTRAL, ALICE]);
-    const left = await startClient({
+    const left = await startClient(homeserver, {
       MATRIX_ACCESS_TOKEN: MISTRAL_TOKEN,
       MATRIX_SESSION_NAME: "one",
     });
-    const right = await startClient({
+    const right = await startClient(homeserver, {
       MATRIX_ACCESS_TOKEN: MISTRAL_TOKEN,
       MATRIX_SESSION_NAME: "two",
     });
@@ -589,17 +405,37 @@ describe("Matrix delivery over stdio", () => {
     addressed(roomId, "for @mistral-three neither");
     const leftSecond = addressed(roomId, "for @mistral-one left second");
     const rightSecond = addressed(roomId, "for @mistral-two right second");
+    const sharedSentinel = addressed(
+      roomId,
+      "for @mistral-one and @mistral-two shared sentinel",
+    );
 
-    const leftEntries = await collectUntil(left, (entries) => entries.length >= 2);
-    const rightEntries = await collectUntil(right, (entries) => entries.length >= 2);
+    const [leftEntries, rightEntries] = await Promise.all([
+      collectUntil(left, (entries) =>
+        entries.some((entry) => entry.event_id === sharedSentinel.event_id)
+      ),
+      collectUntil(right, (entries) =>
+        entries.some((entry) => entry.event_id === sharedSentinel.event_id)
+      ),
+      waitForEventNotification(left, sharedSentinel.event_id),
+      waitForEventNotification(right, sharedSentinel.event_id),
+    ]);
     expect(leftEntries.entries.map((entry) => entry.event_id)).toEqual([
       leftFirst.event_id,
       leftSecond.event_id,
+      sharedSentinel.event_id,
     ]);
     expect(rightEntries.entries.map((entry) => entry.event_id)).toEqual([
       rightFirst.event_id,
       rightSecond.event_id,
+      sharedSentinel.event_id,
     ]);
+    expect(channelNotifications(left).map((notification) =>
+      notification.params?.meta?.event_id
+    )).toEqual([leftFirst.event_id, leftSecond.event_id, sharedSentinel.event_id]);
+    expect(channelNotifications(right).map((notification) =>
+      notification.params?.meta?.event_id
+    )).toEqual([rightFirst.event_id, rightSecond.event_id, sharedSentinel.event_id]);
   });
 
   it("accepts allowed live and old invitations, ignores others, and works without a name", async () => {
@@ -611,13 +447,13 @@ describe("Matrix delivery over stdio", () => {
     const liveInvite = room([ALICE], "!live-invite:mock.test");
     const deniedInvite = room([MALLORY], "!denied-invite:mock.test");
 
-    const running = await startClient();
+    const running = await startClient(homeserver);
     await waitRunning(running);
     await waitForRoom(running, oldInvite);
     homeserver.invite(liveInvite, ALICE, BOT);
     await waitForRoom(running, liveInvite);
 
-    const noSession = await startClient({ MATRIX_SESSION_NAME: undefined });
+    const noSession = await startClient(homeserver, { MATRIX_SESSION_NAME: undefined });
     await waitRunning(noSession);
     await waitForRoom(noSession, noNameInvite);
 
@@ -636,8 +472,8 @@ describe("Matrix delivery over stdio", () => {
 
   it("lets two instances accept the same invitation without disturbing delivery", async () => {
     const invited = room([ALICE], "!shared-invite:mock.test");
-    const left = await startClient({ MATRIX_SESSION_NAME: "one" });
-    const right = await startClient({ MATRIX_SESSION_NAME: "two" });
+    const left = await startClient(homeserver, { MATRIX_SESSION_NAME: "one" });
+    const right = await startClient(homeserver, { MATRIX_SESSION_NAME: "two" });
     await Promise.all([waitRunning(left), waitRunning(right)]);
 
     homeserver.invite(invited, ALICE, BOT);
@@ -661,7 +497,7 @@ describe("Matrix delivery over stdio", () => {
 
   it("stops permanently on sync 401 and explains it in every tool", async () => {
     const roomId = room();
-    const running = await startClient();
+    const running = await startClient(homeserver);
     await waitRunning(running);
     const queued = addressed(roomId, "hello @claude-web1 queued");
     await waitInboxCount(running, 1);
@@ -675,7 +511,7 @@ describe("Matrix delivery over stdio", () => {
     expect(data.syncState).toBe("unauthorized");
     expect(textOf(status)).toContain("The homeserver rejected the access token (HTTP 401)");
     expect(textOf(status)).toContain("Provide a valid MATRIX_ACCESS_TOKEN and restart");
-    const stoppedRequestCount = syncRequestCount();
+    const stoppedRequestCount = syncRequestCount(homeserver);
 
     for (const [name, args] of [
       ["matrix_rooms", {}],
@@ -699,13 +535,13 @@ describe("Matrix delivery over stdio", () => {
     const detach = await callTool(running, "matrix_detach", { room_id: roomId });
     expect(detach.isError).not.toBe(true);
     expect(textOf(detach)).toContain("Matrix sync has stopped");
-    expect(syncRequestCount()).toBe(stoppedRequestCount);
+    expect(syncRequestCount(homeserver)).toBe(stoppedRequestCount);
     expect(running.stderrText()).not.toContain(TOKEN);
   });
 
   async function expectSyncRecovery(failure: { status: number; errcode: string; error: string } | "close") {
     const roomId = room();
-    const running = await startClient({
+    const running = await startClient(homeserver, {
       MATRIX_SYNC_TIMEOUT_MS: "100",
       MATRIX_SYNC_BACKOFF_MIN_MS: "40",
       MATRIX_SYNC_BACKOFF_MAX_MS: "80",
@@ -735,22 +571,38 @@ describe("Matrix delivery over stdio", () => {
     await expectSyncRecovery("close");
   });
 
-  it("removes answered entries after reply, thread, and plain sends", async () => {
+  it("uses channel metadata to answer and clears replied plain and threaded entries", async () => {
     const roomId = room();
-    const running = await startClient();
+    const running = await startClient(homeserver);
     await waitRunning(running);
 
     const replyTarget = addressed(roomId, "hello @claude-web1 reply target");
+    const replyNotification = await waitForEventNotification(running, replyTarget.event_id);
+    expectChannelNotification(replyNotification, {
+      content: "hello @claude-web1 reply target",
+      meta: {
+        room_id: roomId,
+        room_name: "Delivery room",
+        sender: ALICE,
+        sender_name: "Alice Example",
+        event_id: replyTarget.event_id,
+      },
+    });
+    const replyMeta = channelMeta(replyNotification);
     await waitInboxCount(running, 1);
     const replySent = await callTool(running, "matrix_send", {
-      room_id: roomId,
+      room_id: replyMeta.room_id,
       text: "reply answer",
-      reply_to: replyTarget.event_id,
+      reply_to: replyMeta.event_id,
     });
     expect(replySent.isError).not.toBe(true);
+    expect(dataOf<SendData>(replySent)).toMatchObject({
+      room_id: roomId,
+      reply_to: replyTarget.event_id,
+    });
     expect(dataOf<InboxData>(await callTool(running, "matrix_inbox")).entries).toEqual([]);
 
-    homeserver.postMessage(roomId, ALICE, {
+    const threadTarget = homeserver.postMessage(roomId, ALICE, {
       msgtype: "m.text",
       body: "hello @claude-web1 threaded",
       "m.relates_to": {
@@ -760,28 +612,78 @@ describe("Matrix delivery over stdio", () => {
         is_falling_back: true,
       },
     });
+    const threadNotification = await waitForEventNotification(running, threadTarget.event_id);
+    expectChannelNotification(threadNotification, {
+      content: "hello @claude-web1 threaded",
+      meta: {
+        room_id: roomId,
+        room_name: "Delivery room",
+        sender: ALICE,
+        sender_name: "Alice Example",
+        event_id: threadTarget.event_id,
+        thread_id: "$root",
+      },
+    });
+    const threadMeta = channelMeta(threadNotification);
     await waitInboxCount(running, 1);
     const threadSent = await callTool(running, "matrix_send", {
-      room_id: roomId,
+      room_id: threadMeta.room_id,
       text: "thread answer",
-      thread_id: "$root",
+      reply_to: threadMeta.event_id,
+      thread_id: threadMeta.thread_id,
     });
     expect(threadSent.isError).not.toBe(true);
+    expect(dataOf<SendData>(threadSent)).toMatchObject({
+      room_id: roomId,
+      reply_to: threadTarget.event_id,
+      thread_id: "$root",
+    });
     expect(dataOf<InboxData>(await callTool(running, "matrix_inbox")).entries).toEqual([]);
 
-    addressed(roomId, "hello @claude-web1 plain");
+    // Preserve the distinct thread-only removal behavior as well.
+    const threadOnlyTarget = homeserver.postMessage(roomId, ALICE, {
+      msgtype: "m.text",
+      body: "hello @claude-web1 thread only",
+      "m.relates_to": {
+        rel_type: "m.thread",
+        event_id: "$thread-only-root",
+        "m.in_reply_to": { event_id: "$thread-only-root" },
+        is_falling_back: true,
+      },
+    });
+    const threadOnlyMeta = channelMeta(
+      await waitForEventNotification(running, threadOnlyTarget.event_id),
+    );
+    await waitInboxCount(running, 1);
+    const threadOnlySent = await callTool(running, "matrix_send", {
+      room_id: threadOnlyMeta.room_id,
+      text: "thread-only answer",
+      thread_id: threadOnlyMeta.thread_id,
+    });
+    expect(threadOnlySent.isError).not.toBe(true);
+    expect(dataOf<InboxData>(await callTool(running, "matrix_inbox")).entries).toEqual([]);
+
+    const plainTarget = addressed(roomId, "hello @claude-web1 plain");
+    const plainMeta = channelMeta(
+      await waitForEventNotification(running, plainTarget.event_id),
+    );
     await waitInboxCount(running, 1);
     const plainSent = await callTool(running, "matrix_send", {
-      room_id: roomId,
+      room_id: plainMeta.room_id,
       text: "plain answer",
+      reply_to: plainMeta.event_id,
     });
     expect(plainSent.isError).not.toBe(true);
+    expect(dataOf<SendData>(plainSent)).toMatchObject({
+      room_id: roomId,
+      reply_to: plainTarget.event_id,
+    });
     expect(dataOf<InboxData>(await callTool(running, "matrix_inbox")).entries).toEqual([]);
   });
 
   it("drops messages above the per-sender rate limit and logs the drop", async () => {
     const roomId = room();
-    const running = await startClient({ MATRIX_RATE_LIMIT_PER_MINUTE: "2" });
+    const running = await startClient(homeserver, { MATRIX_RATE_LIMIT_PER_MINUTE: "2" });
     await waitRunning(running);
     const first = addressed(roomId, "hello @claude-web1 first");
     const second = addressed(roomId, "hello @claude-web1 second");
@@ -800,24 +702,37 @@ describe("Matrix delivery over stdio", () => {
 
   it("truncates long delivered text and includes the matrix_read hint", async () => {
     const roomId = room();
-    const running = await startClient({ MATRIX_MAX_DELIVERED_LENGTH: "20" });
+    const running = await startClient(homeserver, { MATRIX_MAX_DELIVERED_LENGTH: "20" });
     await waitRunning(running);
     const body = `hello @claude-web1 ${"x".repeat(80)}`;
     const event = addressed(roomId, body);
 
-    const received = await collectUntil(running, (entries) =>
-      entries.some((entry) => entry.event_id === event.event_id)
-    );
+    const [received, notification] = await Promise.all([
+      collectUntil(running, (entries) =>
+        entries.some((entry) => entry.event_id === event.event_id)
+      ),
+      waitForEventNotification(running, event.event_id),
+    ]);
     const text = received.entries[0]?.text ?? "";
     expect(text.startsWith(`${body.slice(0, 20)}\n`)).toBe(true);
     expect(text).toContain("Message truncated");
     expect(text).toContain(String(body.length));
     expect(text).toContain("matrix_read");
     expect(text).not.toBe(body);
+    expectChannelNotification(notification, {
+      content: text,
+      meta: {
+        room_id: roomId,
+        room_name: "Delivery room",
+        sender: ALICE,
+        sender_name: "Alice Example",
+        event_id: event.event_id,
+      },
+    });
   });
 
   it("exits promptly while a long-poll is pending", async () => {
-    const running = await startClient({ MATRIX_SYNC_TIMEOUT_MS: "5000" });
+    const running = await startClient(homeserver, { MATRIX_SYNC_TIMEOUT_MS: "5000" });
     await waitRunning(running);
     await poll(
       async () => homeserver.pendingSyncCount(),
@@ -836,9 +751,13 @@ describe("Matrix delivery over stdio", () => {
     );
   });
 
-  it("keeps the token out of sync errors, stderr, and every new tool result", async () => {
-    const roomId = room();
-    const running = await startClient({ MATRIX_SYNC_TIMEOUT_MS: "100" });
+  it("keeps the token out of sync errors, stderr, tool results, notifications, and URLs", async () => {
+    const roomId = homeserver.createRoom({
+      name: `Token room ${TOKEN}`,
+      members: [BOT, ALICE],
+    });
+    homeserver.addMember(roomId, ALICE, `Alice ${TOKEN}`);
+    const running = await startClient(homeserver, { MATRIX_SYNC_TIMEOUT_MS: "100" });
     await waitRunning(running);
 
     homeserver.failNext(
@@ -864,11 +783,16 @@ describe("Matrix delivery over stdio", () => {
     );
     homeserver.clearFailures();
     const recovery500 = addressed(roomId, `hello @claude-web1 ${TOKEN}`);
-    const recovered500 = await collectUntil(running, (entries) =>
-      entries.some((entry) => entry.event_id === recovery500.event_id)
-    );
+    const [recovered500, recoveryNotification] = await Promise.all([
+      collectUntil(running, (entries) =>
+        entries.some((entry) => entry.event_id === recovery500.event_id)
+      ),
+      waitForEventNotification(running, recovery500.event_id),
+    ]);
     expect(recovered500.entries[0]?.text).toContain("[redacted]");
     expect(recovered500.entries[0]?.text).not.toContain(TOKEN);
+    expect(JSON.stringify(recoveryNotification)).toContain("[redacted]");
+    expect(JSON.stringify(recoveryNotification)).not.toContain(TOKEN);
     await waitRunning(running);
 
     const closeLogOffset = running.stderrText().length;
@@ -878,9 +802,12 @@ describe("Matrix delivery over stdio", () => {
     );
     homeserver.clearFailures();
     const recoveryClose = addressed(roomId, "hello @claude-web1 after close");
-    await collectUntil(running, (entries) =>
-      entries.some((entry) => entry.event_id === recoveryClose.event_id)
-    );
+    await Promise.all([
+      collectUntil(running, (entries) =>
+        entries.some((entry) => entry.event_id === recoveryClose.event_id)
+      ),
+      waitForEventNotification(running, recoveryClose.event_id),
+    ]);
     await waitRunning(running);
 
     homeserver.failNext(
@@ -900,21 +827,6 @@ describe("Matrix delivery over stdio", () => {
       await callTool(running, name, args);
     }
 
-    const encoded = encodeURIComponent(TOKEN);
-    expect(running.stderrText()).not.toContain(TOKEN);
-    expect(running.stderrText()).not.toContain(encoded);
-    for (const output of running.outputs) {
-      expect(output).not.toContain(TOKEN);
-      expect(output).not.toContain(encoded);
-    }
-    for (const error of running.errors) {
-      const rendered = error instanceof Error ? `${error.message}\n${error.stack ?? ""}` : String(error);
-      expect(rendered).not.toContain(TOKEN);
-      expect(rendered).not.toContain(encoded);
-    }
-    for (const request of homeserver.requests) {
-      expect(request.url).not.toContain(TOKEN);
-      expect(request.url).not.toContain(encoded);
-    }
+    await assertTokenHygiene(running, homeserver, TOKEN);
   });
 });

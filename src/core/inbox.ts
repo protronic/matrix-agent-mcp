@@ -60,14 +60,15 @@ export class Inbox {
     return { entries, dropped };
   }
 
-  /** Remove entries answered by a reply or by a send in the same thread. */
+  /** Remove a reply target or entries in the same explicitly identified thread. */
   removeAnswered(sent: { roomId: string; replyTo?: string; threadId?: string }): number {
     let removed = 0;
     this.entries = this.entries.filter((entry) => {
       const inRoom = entry.room_id === sent.roomId;
       const isReply =
         inRoom && sent.replyTo !== undefined && entry.event_id === sent.replyTo;
-      const isSameThread = inRoom && entry.thread_id === sent.threadId;
+      const isSameThread =
+        inRoom && sent.threadId !== undefined && entry.thread_id === sent.threadId;
       if (isReply || isSameThread) {
         removed += 1;
         return false;

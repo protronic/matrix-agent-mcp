@@ -1,19 +1,28 @@
 #!/usr/bin/env node
 import { realpathSync } from "node:fs";
+import { PassThrough } from "node:stream";
 import type { Readable, Writable } from "node:stream";
 import { pathToFileURL } from "node:url";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import type { Server } from "@modelcontextprotocol/sdk/server/index.js";
-import { ConfigError, loadConfig, type Config } from "./config.js";
+import {
+  ConfigError,
+  loadConfig,
+  parseSessionName,
+  type Config,
+} from "./config.js";
 import { createDelivery, type DeliveryController } from "./delivery.js";
 import { createSyncSource } from "./events/sync-source.js";
 import { createMatrixClient, MatrixError } from "./matrix/client.js";
 import { errorText, logError, redact, registerSecret } from "./log.js";
+import { createPush } from "./push/channel.js";
 import { buildServer } from "./server.js";
 import { localpartOf, Session, sessionAddress } from "./session.js";
 import { createToolRegistry } from "./tools/registry.js";
 
 export const STARTUP_TIMEOUT_MS = 10_000;
+/** Leave time for clients with short initialize timeouts to shut down cleanly. */
+export const INITIALIZE_IDENTITY_WAIT_MS = 2_000;
 
 export interface MainOptions {
   env?: Record<string, string | undefined>;
@@ -21,6 +30,38 @@ export interface MainOptions {
   stdout?: Writable;
   fetch?: typeof fetch;
   startupTimeoutMs?: number;
+}
+
+/** Wait for identity without letting initialize or shutdown hang indefinitely. */
+async function waitForIdentity(
+  pending: Promise<void> | undefined,
+  shutdownSignal: AbortSignal,
+  timeoutMs: number,
+): Promise<void> {
+  let timer: NodeJS.Timeout | undefined;
+  let onAbort: (() => void) | undefined;
+  const expired = new Promise<void>((resolve) => {
+    timer = setTimeout(resolve, Math.max(0, timeoutMs));
+  });
+  const aborted = new Promise<void>((resolve) => {
+    onAbort = resolve;
+    if (shutdownSignal.aborted) {
+      onAbort();
+    } else {
+      shutdownSignal.addEventListener("abort", onAbort, { once: true });
+    }
+  });
+
+  try {
+    await Promise.race([pending ?? Promise.resolve(), expired, aborted]);
+  } finally {
+    if (timer) {
+      clearTimeout(timer);
+    }
+    if (onAbort) {
+      shutdownSignal.removeEventListener("abort", onAbort);
+    }
+  }
 }
 
 function startupFailureText(
@@ -93,7 +134,8 @@ async function runMatrixStartup(
 
 /**
  * Run the stdio entry point. The returned promise resolves after connecting;
- * stdin and signal listeners own the subsequent lifetime of the process.
+ * stdin and signal listeners own the subsequent process lifetime. If the short
+ * identity wait expires, Matrix startup and delivery setup continue in background.
  */
 export async function main(options: MainOptions = {}): Promise<void> {
   const env = options.env ?? process.env;
@@ -102,6 +144,7 @@ export async function main(options: MainOptions = {}): Promise<void> {
   let session = new Session();
   const shutdownController = new AbortController();
   const shutdownSignal = shutdownController.signal;
+  const startupTimeoutMs = options.startupTimeoutMs ?? STARTUP_TIMEOUT_MS;
 
   // Register even when another setting is invalid, so every later diagnostic
   // has the token safety net available.
@@ -120,16 +163,27 @@ export async function main(options: MainOptions = {}): Promise<void> {
     session.startupError = redact(`Configuration error: ${reason}`, [
       env.MATRIX_ACCESS_TOKEN ?? "",
     ]);
+    // Capability depends on a valid name even when another setting is invalid.
+    try {
+      session.sessionName = parseSessionName(env.MATRIX_SESSION_NAME);
+    } catch {
+      // An invalid name leaves push disabled.
+    }
   }
 
   let server: Server | undefined;
   let transport: StdioServerTransport | undefined;
   let delivery: DeliveryController | undefined;
+  let push: ReturnType<typeof createPush> | undefined;
   let connected = false;
+  let deliveryStarted = false;
   let shuttingDown = false;
   let shutdownPromise: Promise<void> | undefined;
   let exitCode = 0;
   const cleanup: Array<() => void> = [];
+  // Keep stdin flowing so shutdown remains observable while whoami is pending.
+  // Requests stay buffered until startup or the identity wait completes.
+  const bufferedInput = new PassThrough();
 
   const shutdown = (code = 0): Promise<void> => {
     exitCode = Math.max(exitCode, code);
@@ -160,6 +214,7 @@ export async function main(options: MainOptions = {}): Promise<void> {
         logError(error);
       } finally {
         input.pause();
+        bufferedInput.destroy();
         process.exitCode = exitCode;
       }
     })();
@@ -200,7 +255,26 @@ export async function main(options: MainOptions = {}): Promise<void> {
     () => input.off("end", onInputEnd),
     () => input.off("close", onInputEnd),
     () => input.off("error", onInputError),
+    () => input.unpipe(bufferedInput),
   );
+  input.pipe(bufferedInput);
+
+  const startDelivery = (): void => {
+    if (
+      deliveryStarted ||
+      shuttingDown ||
+      shutdownSignal.aborted ||
+      !connected ||
+      !delivery ||
+      !push ||
+      !server
+    ) {
+      return;
+    }
+    cleanup.push(push.attach(delivery, server));
+    delivery.start();
+    deliveryStarted = true;
+  };
 
   if (config) {
     const activeConfig = config;
@@ -209,7 +283,7 @@ export async function main(options: MainOptions = {}): Promise<void> {
         session,
         activeConfig,
         shutdownSignal,
-        options.startupTimeoutMs ?? STARTUP_TIMEOUT_MS,
+        startupTimeoutMs,
         options.fetch,
       );
       const client = session.client;
@@ -234,25 +308,43 @@ export async function main(options: MainOptions = {}): Promise<void> {
         rateLimitPerMinute: activeConfig.rateLimitPerMinute,
         maxDeliveredLength: activeConfig.maxDeliveredLength,
       });
-      delivery.start();
+      // No-op until the entry point has connected and created push.
+      startDelivery();
     })();
   } else {
     session.startupPromise = Promise.resolve();
   }
 
   try {
+    // Initialize instructions are immutable once sent. Give a successful whoami
+    // a short opportunity to supply identity, but keep short-timeout clients and
+    // shutdown responsive. Startup itself retains its existing longer bound.
+    await waitForIdentity(
+      session.startupPromise,
+      shutdownSignal,
+      Math.min(startupTimeoutMs, INITIALIZE_IDENTITY_WAIT_MS),
+    );
+    if (shuttingDown || shutdownSignal.aborted) {
+      return;
+    }
+
+    push = createPush(session);
     server = buildServer({
       session,
       tools: createToolRegistry(),
+      capabilities: push.capabilities,
+      instructions: push.instructions,
       signal: shutdownSignal,
     });
     server.onerror = (error) => logError(error);
     server.onclose = () => {
       void shutdown(0);
     };
-    transport = new StdioServerTransport(input, output);
+    transport = new StdioServerTransport(bufferedInput, output);
     await server.connect(transport);
     connected = true;
+    // Starting after connect prevents a delivery from racing the transport.
+    startDelivery();
     if (input.readableEnded) {
       await shutdown(0);
     }

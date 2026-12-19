@@ -40,16 +40,20 @@ Plan, Entscheidungen und Stand stehen in Issue #1.
 
 ## Befehle
 - Abhängigkeiten: `pnpm install` (im CI `pnpm install --frozen-lockfile`)
-- `pnpm run check`: Build → Typprüfung → Tests (`build` → `check:types` → `test`), in dieser
-  Reihenfolge. Integrationstests starten `dist/index.js` und benötigen daher einen vorherigen
-  `pnpm run build`.
+- `pnpm run check`: laut `package.json` `pnpm run build && pnpm run check:types && pnpm run test`, also
+  Build → Typprüfung → Tests in dieser Reihenfolge. Integrationstests starten `dist/index.js` und
+  benötigen daher einen vorherigen `pnpm run build`.
 - Einzelschritte: `pnpm run build`, `pnpm run check:types`, `pnpm run test`
-- Eine einzelne Testdatei: `pnpm exec vitest run <Datei>`
+- Eine einzelne Testdatei: `pnpm exec vitest run <Datei>`; bei Integrationstests vorher bauen.
 
 ### Quelltext
 - `src/config.ts`, `src/log.ts`, `src/session.ts`: Konfiguration, Logging und Sitzung.
 - `src/server.ts`, `src/index.ts`: MCP-Server und Einstiegspunkt.
-- `src/events/`, `src/delivery.ts`: Event-Quelle, Sync-Zustände und Delivery an die Inbox.
+- `src/events/`, `src/delivery.ts`: Event-Quelle, Sync-Zustände und Delivery an Inbox und Push.
+- `src/push/channel.ts`: einziges Modul, das Claude Code Channels kennt; Channel-Fähigkeit,
+  `instructions` und `notifications/claude/channel`.
 - `src/matrix/`, `src/tools/`: Matrix-Zugriff, Raumdetails und Werkzeuge (`matrix_status`, `matrix_rooms`, `matrix_attach`, `matrix_detach`, `matrix_inbox`, `matrix_read`, `matrix_send`).
 - `src/core/`: reine Logik ohne MCP und Netz (Formatierung, Nachrichteninhalt, Adressierung, Absenderprüfung, Sync-Auswertung, Inbox, Rate-Limit und Kürzung).
-- `test/mock-homeserver/`, `test/unit/`, `test/integration/`: Mock-Homeserver und Tests.
+- `test/mock-homeserver/`, `test/unit/`, `test/integration/`: Mock-Homeserver, Unit-Tests und
+  Integrationstests über stdio gegen `dist/index.js`, einschließlich Werkzeuge, Delivery und Channel-
+  Benachrichtigungen.
