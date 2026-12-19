@@ -2,6 +2,10 @@ import type { Tool } from "@modelcontextprotocol/sdk/types.js";
 import * as z from "zod";
 import { errorText } from "../log.js";
 import { errorResult, redactToolResult } from "./results.js";
+import { SYNC_UNAUTHORIZED_MESSAGE } from "./matrix-errors.js";
+import { matrixAttachTool } from "./attach.js";
+import { matrixDetachTool } from "./detach.js";
+import { matrixInboxTool } from "./inbox.js";
 import { matrixReadTool } from "./read.js";
 import { matrixRoomsTool } from "./rooms.js";
 import { matrixSendTool } from "./send.js";
@@ -95,6 +99,12 @@ export class ToolRegistry {
     try {
       // No tool may observe a half-initialized identity during startup.
       await ctx.session.waitForStartup(ctx.signal);
+      if (
+        ctx.session.syncState === "unauthorized" &&
+        definition.requiresHomeserver !== false
+      ) {
+        return errorResult(SYNC_UNAUTHORIZED_MESSAGE, undefined, secretsFor(ctx));
+      }
       const parsed = await definition.inputSchema.safeParseAsync(
         args === undefined ? {} : args,
       );
@@ -118,6 +128,9 @@ export class ToolRegistry {
 export const tools: AnyToolDefinition[] = [
   matrixStatusTool,
   matrixRoomsTool,
+  matrixAttachTool,
+  matrixDetachTool,
+  matrixInboxTool,
   matrixReadTool,
   matrixSendTool,
 ];

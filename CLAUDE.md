@@ -49,6 +49,7 @@ Plan, Entscheidungen und Stand stehen in Issue #1.
 ### Quelltext
 - `src/config.ts`, `src/log.ts`, `src/session.ts`: Konfiguration, Logging und Sitzung.
 - `src/server.ts`, `src/index.ts`: MCP-Server und Einstiegspunkt.
-- `src/matrix/`, `src/tools/`: Matrix-Zugriff und Werkzeuge (`matrix_status`, `matrix_rooms`, `matrix_read`, `matrix_send`).
-- `src/core/`: reine Logik ohne MCP und Netz (Formatierung, Nachrichteninhalt, Verlauf, Raumname).
+- `src/events/`, `src/delivery.ts`: Event-Quelle, Sync-Zustände und Delivery an die Inbox.
+- `src/matrix/`, `src/tools/`: Matrix-Zugriff, Raumdetails und Werkzeuge (`matrix_status`, `matrix_rooms`, `matrix_attach`, `matrix_detach`, `matrix_inbox`, `matrix_read`, `matrix_send`).
+- `src/core/`: reine Logik ohne MCP und Netz (Formatierung, Nachrichteninhalt, Adressierung, Absenderprüfung, Sync-Auswertung, Inbox, Rate-Limit und Kürzung).
 - `test/mock-homeserver/`, `test/unit/`, `test/integration/`: Mock-Homeserver und Tests.

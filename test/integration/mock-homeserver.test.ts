@@ -21,6 +21,31 @@ interface MessagePage {
   chunk: MatrixEvent[];
 }
 
+interface SyncStrippedEvent {
+  type: string;
+  state_key: string;
+  sender: string;
+  content: Record<string, unknown>;
+}
+
+interface SyncRoom {
+  timeline: {
+    events: MatrixEvent[];
+    limited: boolean;
+    prev_batch: string;
+  };
+  state: { events: MatrixEvent[] };
+}
+
+interface SyncPage {
+  next_batch: string;
+  rooms: {
+    join: Record<string, SyncRoom>;
+    invite: Record<string, { invite_state: { events: SyncStrippedEvent[] } }>;
+    leave: Record<string, SyncRoom>;
+  };
+}
+
 let homeserver: MockHomeserver;
 let roomId: string;
 
@@ -62,6 +87,44 @@ async function messages(
     headers: auth(token),
   });
   return { response, body: await response.json() as MessagePage };
+}
+
+async function syncRequest(
+  params: Record<string, string> = {},
+  token = TOKEN,
+): Promise<{ response: Response; body: SyncPage }> {
+  const query = new URLSearchParams(params).toString();
+  const response = await fetch(api(`/sync${query ? `?${query}` : ""}`), {
+    headers: auth(token),
+  });
+  return { response, body: await response.json() as SyncPage };
+}
+
+function joinedRoom(body: SyncPage, id = roomId): SyncRoom {
+  const room = body.rooms.join[id];
+  if (room === undefined) {
+    throw new Error(`Missing joined room in sync response: ${id}`);
+  }
+  return room;
+}
+
+function invitedRoom(
+  body: SyncPage,
+  id = roomId,
+): SyncPage["rooms"]["invite"][string] {
+  const room = body.rooms.invite[id];
+  if (room === undefined) {
+    throw new Error(`Missing invited room in sync response: ${id}`);
+  }
+  return room;
+}
+
+function leftRoom(body: SyncPage, id = roomId): SyncRoom {
+  const room = body.rooms.leave[id];
+  if (room === undefined) {
+    throw new Error(`Missing left room in sync response: ${id}`);
+  }
+  return room;
 }
 
 async function collectMessages(
@@ -314,12 +377,10 @@ describe("mock homeserver errors and authentication", () => {
     expect(await json(unknownEvent)).toMatchObject({ errcode: "M_NOT_FOUND" });
   });
 
-  it("answers /sync and unknown endpoints with M_UNRECOGNIZED", async () => {
-    for (const path of ["/sync", "/not-an-endpoint"]) {
-      const response = await fetch(api(path), { headers: auth() });
-      expect(response.status).toBe(404);
-      expect(await json(response)).toMatchObject({ errcode: "M_UNRECOGNIZED" });
-    }
+  it("answers unknown endpoints with M_UNRECOGNIZED", async () => {
+    const response = await fetch(api("/not-an-endpoint"), { headers: auth() });
+    expect(response.status).toBe(404);
+    expect(await json(response)).toMatchObject({ errcode: "M_UNRECOGNIZED" });
   });
 
   it("throws clear helper errors for unknown room ids", () => {
@@ -505,5 +566,376 @@ describe("mock homeserver transactions and failures", () => {
 
     await expect(homeserver.close()).resolves.toBeUndefined();
     pending.destroy();
+  });
+});
+
+describe("mock homeserver sync responses and filters", () => {
+  it("returns initial joined timelines and stripped invite state", async () => {
+    const message = homeserver.postMessage(roomId, ALICE, "hello");
+    homeserver.invite(roomId, ALICE, BOB);
+
+    const alice = await syncRequest({
+      filter: JSON.stringify({
+        room: {
+          timeline: { types: ["m.room.message"] },
+          state: { types: ["m.room.name", "m.room.member"] },
+        },
+      }),
+    });
+    expect(alice.response.status).toBe(200);
+    expect(alice.body.next_batch).toMatch(/^s\d+$/);
+    const joined = joinedRoom(alice.body);
+    expect(joined.timeline.events.map((event) => event.event_id)).toEqual([message.event_id]);
+    expect(joined.timeline.limited).toBe(false);
+    expect(joined.timeline.prev_batch).toEqual(expect.any(String));
+    expect(joined.state.events).toEqual(expect.arrayContaining([
+      expect.objectContaining({ type: "m.room.name", content: { name: "Test room" } }),
+    ]));
+    for (const event of [...joined.timeline.events, ...joined.state.events]) {
+      expect(event).not.toHaveProperty("room_id");
+    }
+
+    const bob = await syncRequest({}, BOB_TOKEN);
+    expect(bob.response.status).toBe(200);
+    expect(bob.body.rooms.join).toEqual({});
+    const invite = invitedRoom(bob.body).invite_state.events;
+    const ownMember = invite.find((event) =>
+      event.type === "m.room.member" && event.state_key === BOB
+    );
+    expect(ownMember).toMatchObject({
+      type: "m.room.member",
+      state_key: BOB,
+      sender: ALICE,
+      content: { membership: "invite" },
+    });
+    expect(Object.keys(ownMember ?? {}).sort()).toEqual([
+      "content",
+      "sender",
+      "state_key",
+      "type",
+    ]);
+    expect(ownMember).not.toHaveProperty("event_id");
+    expect(ownMember).not.toHaveProperty("origin_server_ts");
+    expect(ownMember).not.toHaveProperty("room_id");
+    expect(invite).toEqual(expect.arrayContaining([
+      expect.objectContaining({ type: "m.room.name", state_key: "" }),
+      expect.objectContaining({
+        type: "m.room.join_rules",
+        state_key: "",
+        content: { join_rule: "invite" },
+      }),
+    ]));
+  });
+
+  it("returns only events after since", async () => {
+    const filter = JSON.stringify({
+      room: { timeline: { types: ["m.room.message"] }, state: { types: [] } },
+    });
+    const before = homeserver.postMessage(roomId, ALICE, "before");
+    const initial = await syncRequest({ filter });
+    expect(joinedRoom(initial.body).timeline.events.map((event) => event.event_id))
+      .toEqual([before.event_id]);
+
+    const after = homeserver.postMessage(roomId, ALICE, "after");
+    const delta = await syncRequest({ since: initial.body.next_batch, filter });
+    expect(delta.response.status).toBe(200);
+    expect(delta.body.next_batch).not.toBe(initial.body.next_batch);
+    expect(joinedRoom(delta.body).timeline.events.map((event) => event.event_id))
+      .toEqual([after.event_id]);
+    expect(joinedRoom(delta.body).state.events).toEqual([]);
+  });
+
+  it("applies exact timeline types, trailing wildcards, and not_types", async () => {
+    const message = homeserver.postMessage(roomId, ALICE, "plain");
+    const encrypted = homeserver.postEvent(roomId, "m.room.encrypted", ALICE, {
+      algorithm: "m.megolm.v1.aes-sha2",
+      ciphertext: "secret",
+    });
+    homeserver.postEvent(roomId, "com.example.other", ALICE, { value: true });
+
+    const exact = await syncRequest({
+      filter: JSON.stringify({
+        room: {
+          timeline: { types: ["m.room.message", "m.room.encrypted"] },
+          state: { types: [] },
+        },
+      }),
+    });
+    expect(joinedRoom(exact.body).timeline.events.map((event) => event.event_id))
+      .toEqual([message.event_id, encrypted.event_id]);
+
+    const wildcard = await syncRequest({
+      filter: JSON.stringify({
+        room: {
+          timeline: { types: ["m.room.m*"], not_types: ["m.room.member"] },
+          state: { types: [] },
+        },
+      }),
+    });
+    expect(joinedRoom(wildcard.body).timeline.events.map((event) => event.event_id))
+      .toEqual([message.event_id]);
+  });
+
+  it("keeps the newest events under limit and handles zero limits and empty types", async () => {
+    homeserver.postMessage(roomId, ALICE, "older");
+    const newest = homeserver.postMessage(roomId, ALICE, "newest");
+    const limited = await syncRequest({
+      filter: JSON.stringify({
+        room: {
+          timeline: { types: ["m.room.message"], limit: 1 },
+          state: { types: [] },
+        },
+      }),
+    });
+    expect(joinedRoom(limited.body).timeline.events.map((event) => event.event_id))
+      .toEqual([newest.event_id]);
+    expect(joinedRoom(limited.body).timeline.limited).toBe(true);
+
+    const zero = await syncRequest({
+      filter: JSON.stringify({
+        room: {
+          timeline: { types: ["m.room.message"], limit: 0 },
+          state: { types: [] },
+        },
+      }),
+    });
+    expect(joinedRoom(zero.body).timeline.events).toEqual([]);
+    expect(joinedRoom(zero.body).timeline.limited).toBe(true);
+    expect(joinedRoom(zero.body).state.events).toEqual([]);
+
+    const noTypes = await syncRequest({
+      filter: JSON.stringify({
+        room: { timeline: { types: [] }, state: { types: [] } },
+      }),
+    });
+    expect(joinedRoom(noTypes.body).timeline.events).toEqual([]);
+    expect(joinedRoom(noTypes.body).timeline.limited).toBe(false);
+    expect(joinedRoom(noTypes.body).state.events).toEqual([]);
+  });
+});
+
+describe("mock homeserver sync long-polling", () => {
+  const messageFilter = JSON.stringify({
+    room: { timeline: { types: ["m.room.message"] }, state: { types: [] } },
+  });
+
+  it("returns immediately when a matching event arrives", async () => {
+    const initial = await syncRequest({ filter: messageFilter });
+    const started = Date.now();
+    const pending = syncRequest({
+      since: initial.body.next_batch,
+      timeout: "1000",
+      filter: messageFilter,
+    });
+    await vi.waitFor(() => {
+      expect(homeserver.pendingSyncCount()).toBe(1);
+    });
+
+    const message = homeserver.postMessage(roomId, ALICE, "wake up");
+    const { response, body } = await pending;
+    expect(Date.now() - started).toBeLessThan(500);
+    expect(response.status).toBe(200);
+    expect(joinedRoom(body).timeline.events.map((event) => event.event_id))
+      .toEqual([message.event_id]);
+    expect(homeserver.pendingSyncCount()).toBe(0);
+  });
+
+  it("returns empty rooms after a short timeout", async () => {
+    const initial = await syncRequest({ filter: messageFilter });
+    const started = Date.now();
+    const { response, body } = await syncRequest({
+      since: initial.body.next_batch,
+      timeout: "60",
+      filter: messageFilter,
+    });
+    expect(Date.now() - started).toBeLessThan(500);
+    expect(response.status).toBe(200);
+    expect(body).toEqual({
+      next_batch: initial.body.next_batch,
+      rooms: { join: {}, invite: {}, leave: {} },
+    });
+    expect(homeserver.pendingSyncCount()).toBe(0);
+  });
+
+  it("wakes two simultaneous long-polls using the same token", async () => {
+    const initial = await syncRequest({ filter: messageFilter });
+    const params = {
+      since: initial.body.next_batch,
+      timeout: "500",
+      filter: messageFilter,
+    };
+    const first = syncRequest(params);
+    const second = syncRequest(params);
+    await vi.waitFor(() => {
+      expect(homeserver.pendingSyncCount()).toBe(2);
+    });
+
+    const message = homeserver.postMessage(roomId, ALICE, "for both");
+    const responses = await Promise.all([first, second]);
+    for (const { response, body } of responses) {
+      expect(response.status).toBe(200);
+      expect(joinedRoom(body).timeline.events.map((event) => event.event_id))
+        .toEqual([message.event_id]);
+    }
+    expect(homeserver.pendingSyncCount()).toBe(0);
+  });
+
+  it("wakes for an invitation and reports a later join and leave", async () => {
+    const initial = await syncRequest({}, BOB_TOKEN);
+    const pending = syncRequest({
+      since: initial.body.next_batch,
+      timeout: "500",
+    }, BOB_TOKEN);
+    await vi.waitFor(() => {
+      expect(homeserver.pendingSyncCount()).toBe(1);
+    });
+
+    homeserver.invite(roomId, ALICE, BOB);
+    const invited = await pending;
+    expect(invited.response.status).toBe(200);
+    expect(invitedRoom(invited.body).invite_state.events).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        type: "m.room.member",
+        state_key: BOB,
+        sender: ALICE,
+        content: expect.objectContaining({ membership: "invite" }),
+      }),
+    ]));
+
+    const joinResponse = await fetch(api(`/rooms/${encodeURIComponent(roomId)}/join`), {
+      method: "POST",
+      headers: { ...auth(BOB_TOKEN), "Content-Type": "application/json" },
+      body: "{}",
+    });
+    expect(joinResponse.status).toBe(200);
+    const joined = await syncRequest({ since: invited.body.next_batch }, BOB_TOKEN);
+    expect(joinedRoom(joined.body).timeline.events).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        type: "m.room.member",
+        state_key: BOB,
+        content: expect.objectContaining({ membership: "join" }),
+      }),
+    ]));
+    expect(joinedRoom(joined.body).state.events).toEqual(expect.arrayContaining([
+      expect.objectContaining({ type: "m.room.name" }),
+    ]));
+
+    homeserver.removeMember(roomId, BOB);
+    const left = await syncRequest({ since: joined.body.next_batch }, BOB_TOKEN);
+    expect(leftRoom(left.body).timeline.events).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        type: "m.room.member",
+        state_key: BOB,
+        content: expect.objectContaining({ membership: "leave" }),
+      }),
+    ]));
+    expect(left.body.rooms.join[roomId]).toBeUndefined();
+    expect(left.body.rooms.invite[roomId]).toBeUndefined();
+  });
+
+  it("close() ends a pending long-poll promptly", async () => {
+    const initial = await syncRequest({ filter: messageFilter });
+    const pending = syncRequest({
+      since: initial.body.next_batch,
+      timeout: "1000",
+      filter: messageFilter,
+    });
+    const outcome = pending.then(
+      () => "resolved" as const,
+      () => "rejected" as const,
+    );
+    await vi.waitFor(() => {
+      expect(homeserver.pendingSyncCount()).toBe(1);
+    });
+
+    const started = Date.now();
+    await expect(homeserver.close()).resolves.toBeUndefined();
+    expect(Date.now() - started).toBeLessThan(500);
+    expect(["resolved", "rejected"]).toContain(await outcome);
+    expect(homeserver.pendingSyncCount()).toBe(0);
+  });
+});
+
+describe("mock homeserver sync errors and failures", () => {
+  it("revokes a token and answers its pending long-poll with 401", async () => {
+    const initial = await syncRequest();
+    const pending = syncRequest({
+      since: initial.body.next_batch,
+      timeout: "500",
+    });
+    await vi.waitFor(() => {
+      expect(homeserver.pendingSyncCount()).toBe(1);
+    });
+
+    homeserver.revokeToken(TOKEN);
+    const revoked = await pending;
+    expect(revoked.response.status).toBe(401);
+    expect(revoked.body).toMatchObject({ errcode: "M_UNKNOWN_TOKEN" });
+    expect(homeserver.pendingSyncCount()).toBe(0);
+
+    const laterSync = await syncRequest();
+    expect(laterSync.response.status).toBe(401);
+    expect(laterSync.body).toMatchObject({ errcode: "M_UNKNOWN_TOKEN" });
+    const laterWhoami = await fetch(api("/account/whoami"), { headers: auth() });
+    expect(laterWhoami.status).toBe(401);
+    expect(await json(laterWhoami)).toMatchObject({ errcode: "M_UNKNOWN_TOKEN" });
+  });
+
+  it("injects a matched 500 failure on /sync only once", async () => {
+    homeserver.failNext(
+      { status: 500, error: "sync failed" },
+      {
+        match: ({ method, path }) => method === "GET" && path === `${API_PREFIX}/sync`,
+      },
+    );
+    const failed = await syncRequest();
+    expect(failed.response.status).toBe(500);
+    expect(failed.body).toMatchObject({ errcode: "M_UNKNOWN", error: "sync failed" });
+    const recovered = await syncRequest();
+    expect(recovered.response.status).toBe(200);
+  });
+
+  it("includes retry_after_ms in a 429 sync failure", async () => {
+    homeserver.failNext(
+      { status: 429, retryAfterMs: 25 },
+      {
+        match: ({ method, path }) => method === "GET" && path === `${API_PREFIX}/sync`,
+      },
+    );
+    const failed = await syncRequest();
+    expect(failed.response.status).toBe(429);
+    expect(failed.body).toMatchObject({
+      errcode: "M_LIMIT_EXCEEDED",
+      retry_after_ms: 25,
+    });
+  });
+
+  it("destroys the socket for a matched close failure on /sync", async () => {
+    homeserver.failNext("close", {
+      match: ({ method, path }) => method === "GET" && path === `${API_PREFIX}/sync`,
+    });
+    await expect(syncRequest()).rejects.toThrow();
+    expect(homeserver.requests.at(-1)?.path).toBe(`${API_PREFIX}/sync`);
+    const recovered = await syncRequest();
+    expect(recovered.response.status).toBe(200);
+  });
+
+  it("rejects invalid since and filter parameters and unknown tokens", async () => {
+    for (const since of ["not-a-token", "4", "s999999"]) {
+      const invalidSince = await syncRequest({ since });
+      expect(invalidSince.response.status).toBe(400);
+      expect(invalidSince.body).toMatchObject({ errcode: "M_INVALID_PARAM" });
+    }
+
+    const invalidFilter = await syncRequest({ filter: "{" });
+    expect(invalidFilter.response.status).toBe(400);
+    expect(invalidFilter.body).toMatchObject({ errcode: "M_BAD_JSON" });
+    const nonObjectFilter = await syncRequest({ filter: "[]" });
+    expect(nonObjectFilter.response.status).toBe(400);
+    expect(nonObjectFilter.body).toMatchObject({ errcode: "M_INVALID_PARAM" });
+
+    const wrongToken = await syncRequest({}, "wrong-token");
+    expect(wrongToken.response.status).toBe(401);
+    expect(wrongToken.body).toMatchObject({ errcode: "M_UNKNOWN_TOKEN" });
   });
 });

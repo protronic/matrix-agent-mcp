@@ -109,12 +109,64 @@ describe("loadConfig", () => {
     );
   });
 
+  it("uses positive delivery and sync defaults", () => {
+    expect(loadConfig(validEnv())).toMatchObject({
+      syncTimeoutMs: 30_000,
+      syncBackoffMinMs: 1_000,
+      syncBackoffMaxMs: 60_000,
+      rateLimitPerMinute: 10,
+      maxDeliveredLength: 4000,
+      inboxLimit: 50,
+    });
+  });
+
+  it("parses all optional sync, delivery, rate-limit, and inbox knobs", () => {
+    expect(loadConfig({
+      ...validEnv(),
+      MATRIX_SYNC_TIMEOUT_MS: " 250 ",
+      MATRIX_SYNC_BACKOFF_MIN_MS: "20",
+      MATRIX_SYNC_BACKOFF_MAX_MS: "50",
+      MATRIX_RATE_LIMIT_PER_MINUTE: "2",
+      MATRIX_MAX_DELIVERED_LENGTH: "80",
+      MATRIX_INBOX_LIMIT: "3",
+    })).toMatchObject({
+      syncTimeoutMs: 250,
+      syncBackoffMinMs: 20,
+      syncBackoffMaxMs: 50,
+      rateLimitPerMinute: 2,
+      maxDeliveredLength: 80,
+      inboxLimit: 3,
+    });
+  });
+
+  it("rejects zero, negative, fractional, empty, and unsafe tuning values", () => {
+    const variables = [
+      "MATRIX_SYNC_TIMEOUT_MS",
+      "MATRIX_SYNC_BACKOFF_MIN_MS",
+      "MATRIX_SYNC_BACKOFF_MAX_MS",
+      "MATRIX_RATE_LIMIT_PER_MINUTE",
+      "MATRIX_MAX_DELIVERED_LENGTH",
+      "MATRIX_INBOX_LIMIT",
+    ] as const;
+    for (const variable of variables) {
+      for (const value of ["0", "-1", "1.5", "abc", "", "9007199254740992"]) {
+        expectConfigError({ ...validEnv(), [variable]: value }, variable);
+      }
+    }
+  });
+
   it("never includes the token in validation errors", () => {
     const cases = [
       { ...validEnv(), MATRIX_HOMESERVER_URL: `not a URL ${TOKEN}` },
       { ...validEnv(), MATRIX_SESSION_NAME: TOKEN },
       { ...validEnv(), MATRIX_ALLOWED_SENDERS: TOKEN },
       { ...validEnv(), MATRIX_SESSION_PREFIX: TOKEN },
+      { ...validEnv(), MATRIX_SYNC_TIMEOUT_MS: TOKEN },
+      { ...validEnv(), MATRIX_SYNC_BACKOFF_MIN_MS: TOKEN },
+      { ...validEnv(), MATRIX_SYNC_BACKOFF_MAX_MS: TOKEN },
+      { ...validEnv(), MATRIX_RATE_LIMIT_PER_MINUTE: TOKEN },
+      { ...validEnv(), MATRIX_MAX_DELIVERED_LENGTH: TOKEN },
+      { ...validEnv(), MATRIX_INBOX_LIMIT: TOKEN },
     ];
     for (const env of cases) {
       let thrown: unknown;

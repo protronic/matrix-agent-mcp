@@ -5,6 +5,8 @@ import { pathToFileURL } from "node:url";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import type { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { ConfigError, loadConfig, type Config } from "./config.js";
+import { createDelivery, type DeliveryController } from "./delivery.js";
+import { createSyncSource } from "./events/sync-source.js";
 import { createMatrixClient, MatrixError } from "./matrix/client.js";
 import { errorText, logError, redact, registerSecret } from "./log.js";
 import { buildServer } from "./server.js";
@@ -48,7 +50,7 @@ async function runMatrixStartup(
   shutdownSignal: AbortSignal,
   timeoutMs: number,
   fetchImpl: typeof fetch | undefined,
-): Promise<void> {
+): Promise<boolean> {
   const timeoutController = new AbortController();
   const timeout = setTimeout(() => {
     timeoutController.abort(new DOMException("Matrix whoami timeout", "TimeoutError"));
@@ -63,7 +65,7 @@ async function runMatrixStartup(
     });
     const whoami = await client.whoami(signal);
     if (shutdownSignal.aborted) {
-      return;
+      return false;
     }
     if (typeof whoami.user_id !== "string" || whoami.user_id.length === 0) {
       throw new Error("Matrix whoami returned an invalid user ID");
@@ -73,6 +75,7 @@ async function runMatrixStartup(
     session.userId = whoami.user_id;
     session.localpart = localpart;
     session.address = sessionAddress(localpart, session.sessionName);
+    return true;
   } catch (error) {
     if (!shutdownSignal.aborted) {
       session.startupError = startupFailureText(
@@ -82,6 +85,7 @@ async function runMatrixStartup(
         config.accessToken,
       );
     }
+    return false;
   } finally {
     clearTimeout(timeout);
   }
@@ -95,7 +99,7 @@ export async function main(options: MainOptions = {}): Promise<void> {
   const env = options.env ?? process.env;
   const input = options.stdin ?? process.stdin;
   const output = options.stdout ?? process.stdout;
-  const session = new Session();
+  let session = new Session();
   const shutdownController = new AbortController();
   const shutdownSignal = shutdownController.signal;
 
@@ -106,7 +110,8 @@ export async function main(options: MainOptions = {}): Promise<void> {
   let config: Config | undefined;
   try {
     config = loadConfig(env);
-    session.applyConfig(config);
+    // Construct with the loaded limits so the owned inbox gets MATRIX_INBOX_LIMIT.
+    session = new Session({ config });
     registerSecret(config.accessToken);
   } catch (error) {
     const reason = error instanceof ConfigError
@@ -119,6 +124,7 @@ export async function main(options: MainOptions = {}): Promise<void> {
 
   let server: Server | undefined;
   let transport: StdioServerTransport | undefined;
+  let delivery: DeliveryController | undefined;
   let connected = false;
   let shuttingDown = false;
   let shutdownPromise: Promise<void> | undefined;
@@ -132,7 +138,15 @@ export async function main(options: MainOptions = {}): Promise<void> {
     }
     shuttingDown = true;
     shutdownPromise = (async () => {
+      // If a third-party handle ignores cancellation, do not hang forever.
+      const fallback = setTimeout(() => process.exit(exitCode), 1000);
+      fallback.unref();
       shutdownController.abort(new DOMException("Server shutdown", "AbortError"));
+      try {
+        await delivery?.stop();
+      } catch (error) {
+        logError(error);
+      }
       for (const dispose of cleanup.splice(0)) {
         dispose();
       }
@@ -147,9 +161,6 @@ export async function main(options: MainOptions = {}): Promise<void> {
       } finally {
         input.pause();
         process.exitCode = exitCode;
-        // If a third-party handle ignores cancellation, do not hang forever.
-        const fallback = setTimeout(() => process.exit(exitCode), 1000);
-        fallback.unref();
       }
     })();
     return shutdownPromise;
@@ -192,13 +203,39 @@ export async function main(options: MainOptions = {}): Promise<void> {
   );
 
   if (config) {
-    session.startupPromise = runMatrixStartup(
-      session,
-      config,
-      shutdownSignal,
-      options.startupTimeoutMs ?? STARTUP_TIMEOUT_MS,
-      options.fetch,
-    );
+    const activeConfig = config;
+    session.startupPromise = (async () => {
+      const started = await runMatrixStartup(
+        session,
+        activeConfig,
+        shutdownSignal,
+        options.startupTimeoutMs ?? STARTUP_TIMEOUT_MS,
+        options.fetch,
+      );
+      const client = session.client;
+      const userId = session.userId;
+      if (!started || shutdownSignal.aborted || !client || !userId) {
+        return;
+      }
+
+      const source = createSyncSource({
+        client,
+        userId,
+        signal: shutdownSignal,
+        timeoutMs: activeConfig.syncTimeoutMs,
+        backoffMinMs: activeConfig.syncBackoffMinMs,
+        backoffMaxMs: activeConfig.syncBackoffMaxMs,
+      });
+      delivery = createDelivery({
+        session,
+        client,
+        source,
+        signal: shutdownSignal,
+        rateLimitPerMinute: activeConfig.rateLimitPerMinute,
+        maxDeliveredLength: activeConfig.maxDeliveredLength,
+      });
+      delivery.start();
+    })();
   } else {
     session.startupPromise = Promise.resolve();
   }

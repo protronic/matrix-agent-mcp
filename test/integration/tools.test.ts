@@ -709,7 +709,9 @@ describe("Matrix room tools over stdio", () => {
     expect(invalidEvent.isError).toBe(true);
     expect(textOf(invalidEvent)).toContain("'$'");
 
-    expect(homeserver.requests).toHaveLength(0);
+    expect(homeserver.requests.filter((request) =>
+      request.method === "PUT" && request.path.includes("/send/m.room.message/")
+    )).toHaveLength(0);
     expect(homeserver.events(roomId)).toHaveLength(initialEvents);
   });
 

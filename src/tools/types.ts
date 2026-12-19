@@ -14,6 +14,8 @@ export interface ToolDefinition<Args = unknown> {
   description: string;
   inputSchema: z.ZodType<Args>;
   outputSchema?: z.ZodType<Record<string, unknown>>;
+  /** False only for tools that can work from local state after sync stops. */
+  requiresHomeserver?: boolean;
   handler(args: Args, ctx: ToolContext): Promise<ToolResult> | ToolResult;
 }
 

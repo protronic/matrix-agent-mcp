@@ -68,19 +68,22 @@ describe("matrix_status", () => {
       allowedSenders: ["@alice:example.org"],
       syncState: "not_started",
       connectedRooms: [],
+      inboxCount: 0,
       pushPossible: false,
     });
     expect(JSON.stringify(result)).not.toContain(TOKEN);
   });
 
-  it("derives the address and push hint when a session name is set", async () => {
+  it("derives the address and describes inbox polling without claiming push", async () => {
     const result = await handleMatrixStatus({}, context(readySession("work")));
     expect(textOf(result)).toContain("Address: @mistral-work");
-    expect(textOf(result)).toContain("Push possible: yes");
+    expect(textOf(result)).toContain("Push possible: no");
+    expect(textOf(result)).toContain("push notifications are not implemented yet");
     expect(result.structuredContent).toMatchObject({
       sessionName: "work",
       address: "@mistral-work",
-      pushPossible: true,
+      inboxCount: 0,
+      pushPossible: false,
     });
   });
 

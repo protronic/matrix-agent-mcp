@@ -1,3 +1,11 @@
+import { DEFAULT_INBOX_LIMIT } from "./core/inbox.js";
+import { DEFAULT_RATE_LIMIT_PER_MINUTE } from "./core/rate-limit.js";
+import { DEFAULT_MAX_DELIVERED_LENGTH } from "./core/truncate.js";
+
+export const DEFAULT_SYNC_TIMEOUT_MS = 30_000;
+export const DEFAULT_SYNC_BACKOFF_MIN_MS = 1_000;
+export const DEFAULT_SYNC_BACKOFF_MAX_MS = 60_000;
+
 /** Configuration loaded from the process environment. */
 export interface Config {
   homeserverUrl: string;
@@ -5,6 +13,12 @@ export interface Config {
   sessionName?: string;
   allowedSenders: string[];
   sessionPrefix: boolean;
+  syncTimeoutMs: number;
+  syncBackoffMinMs: number;
+  syncBackoffMaxMs: number;
+  rateLimitPerMinute: number;
+  maxDeliveredLength: number;
+  inboxLimit: number;
 }
 
 /** An error caused by an invalid or missing environment setting. */
@@ -128,6 +142,25 @@ function parseSessionPrefix(value: string | undefined): boolean {
   );
 }
 
+function parsePositiveInteger(
+  value: string | undefined,
+  variable: string,
+  defaultValue: number,
+): number {
+  if (value === undefined) {
+    return defaultValue;
+  }
+  const normalized = value.trim();
+  if (!/^[1-9]\d*$/.test(normalized)) {
+    throw new ConfigError(`${variable} must be a positive integer`, variable);
+  }
+  const parsed = Number(normalized);
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+    throw new ConfigError(`${variable} must be a positive safe integer`, variable);
+  }
+  return parsed;
+}
+
 /** Load and validate configuration without performing any network I/O. */
 export function loadConfig(env: Record<string, string | undefined>): Config {
   const rawHomeserverUrl = env.MATRIX_HOMESERVER_URL;
@@ -150,6 +183,36 @@ export function loadConfig(env: Record<string, string | undefined>): Config {
   const sessionName = parseSessionName(env.MATRIX_SESSION_NAME);
   const allowedSenders = parseAllowedSenders(env.MATRIX_ALLOWED_SENDERS);
   const sessionPrefix = parseSessionPrefix(env.MATRIX_SESSION_PREFIX);
+  const syncTimeoutMs = parsePositiveInteger(
+    env.MATRIX_SYNC_TIMEOUT_MS,
+    "MATRIX_SYNC_TIMEOUT_MS",
+    DEFAULT_SYNC_TIMEOUT_MS,
+  );
+  const syncBackoffMinMs = parsePositiveInteger(
+    env.MATRIX_SYNC_BACKOFF_MIN_MS,
+    "MATRIX_SYNC_BACKOFF_MIN_MS",
+    DEFAULT_SYNC_BACKOFF_MIN_MS,
+  );
+  const syncBackoffMaxMs = parsePositiveInteger(
+    env.MATRIX_SYNC_BACKOFF_MAX_MS,
+    "MATRIX_SYNC_BACKOFF_MAX_MS",
+    DEFAULT_SYNC_BACKOFF_MAX_MS,
+  );
+  const rateLimitPerMinute = parsePositiveInteger(
+    env.MATRIX_RATE_LIMIT_PER_MINUTE,
+    "MATRIX_RATE_LIMIT_PER_MINUTE",
+    DEFAULT_RATE_LIMIT_PER_MINUTE,
+  );
+  const maxDeliveredLength = parsePositiveInteger(
+    env.MATRIX_MAX_DELIVERED_LENGTH,
+    "MATRIX_MAX_DELIVERED_LENGTH",
+    DEFAULT_MAX_DELIVERED_LENGTH,
+  );
+  const inboxLimit = parsePositiveInteger(
+    env.MATRIX_INBOX_LIMIT,
+    "MATRIX_INBOX_LIMIT",
+    DEFAULT_INBOX_LIMIT,
+  );
 
   return {
     homeserverUrl,
@@ -157,5 +220,11 @@ export function loadConfig(env: Record<string, string | undefined>): Config {
     ...(sessionName === undefined ? {} : { sessionName }),
     allowedSenders,
     sessionPrefix,
+    syncTimeoutMs,
+    syncBackoffMinMs,
+    syncBackoffMaxMs,
+    rateLimitPerMinute,
+    maxDeliveredLength,
+    inboxLimit,
   };
 }

@@ -26,13 +26,15 @@ export class MatrixError extends Error {
   readonly status: number;
   readonly errcode: string;
   readonly unauthorized: boolean;
+  readonly retryAfterMs?: number;
 
-  constructor(message: string, status: number, errcode: string) {
+  constructor(message: string, status: number, errcode: string, retryAfterMs?: number) {
     super(message);
     this.name = "MatrixError";
     this.status = status;
     this.errcode = errcode;
     this.unauthorized = status === 401;
+    this.retryAfterMs = retryAfterMs;
   }
 }
 
@@ -145,6 +147,7 @@ export function createMatrixClient(options: MatrixClientOptions): MatrixClient {
         `Matrix request failed: HTTP ${response.status} ${safeErrcode}${suffix}`,
         response.status,
         safeErrcode,
+        readRetryAfterMs(response, body),
       );
     }
 
@@ -262,6 +265,29 @@ function readErrorMessage(body: unknown): string | undefined {
     }
   }
   return undefined;
+}
+
+function readRetryAfterMs(response: Response, body: unknown): number | undefined {
+  if (response.status !== 429) {
+    return undefined;
+  }
+
+  if (typeof body === "object" && body !== null && "retry_after_ms" in body) {
+    const retryAfterMs = (body as { retry_after_ms?: unknown }).retry_after_ms;
+    if (typeof retryAfterMs === "number" && Number.isFinite(retryAfterMs) && retryAfterMs >= 0) {
+      return retryAfterMs;
+    }
+  }
+
+  const header = response.headers.get("Retry-After")?.trim();
+  if (!header) {
+    return undefined;
+  }
+  const seconds = Number(header);
+  const retryAfterMs = seconds * 1000;
+  return Number.isFinite(seconds) && seconds >= 0 && Number.isFinite(retryAfterMs)
+    ? retryAfterMs
+    : undefined;
 }
 
 function singleLine(value: string): string | undefined {

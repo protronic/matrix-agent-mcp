@@ -20,6 +20,13 @@ export interface RecordedRequest {
   body: unknown;
 }
 
+interface ForcedFailure {
+  status: number;
+  errcode?: string;
+  error?: string;
+  retryAfterMs?: number;
+}
+
 export interface MockHomeserver {
   readonly baseUrl: string;
   readonly serverName: string;
@@ -54,13 +61,17 @@ export interface MockHomeserver {
   ): MatrixEvent;
   events(roomId: string): MatrixEvent[];
   failNext(
-    failure: { status: number; errcode?: string; error?: string } | "close",
+    failure: ForcedFailure | "close",
     options?: {
       times?: number;
       match?: (req: { method: string; path: string }) => boolean;
     },
   ): void;
   clearFailures(): void;
+  /** Revoke a token permanently and answer its pending long-polls with 401. */
+  revokeToken(token: string): void;
+  /** Number of /sync requests currently held for long-polling. */
+  pendingSyncCount(): number;
   readonly requests: RecordedRequest[];
   clearRequests(): void;
   close(): Promise<void>;
@@ -100,9 +111,72 @@ interface Room {
 }
 
 interface FailureRule {
-  failure: { status: number; errcode?: string; error?: string } | "close";
+  failure: ForcedFailure | "close";
   remaining: number;
   match?: (req: { method: string; path: string }) => boolean;
+}
+
+interface MockEventFilter {
+  types?: string[];
+  not_types?: string[];
+  senders?: string[];
+  not_senders?: string[];
+  limit?: number;
+}
+
+interface MockSyncFilter {
+  room?: {
+    timeline?: MockEventFilter;
+    state?: MockEventFilter;
+  };
+}
+
+interface MockStrippedStateEvent {
+  type: string;
+  state_key: string;
+  sender: string;
+  content: Record<string, unknown>;
+}
+
+interface MockTimeline {
+  events: MatrixEvent[];
+  limited: boolean;
+  prev_batch: string;
+}
+
+interface MockRoomSync {
+  timeline: MockTimeline;
+  state: { events: MatrixEvent[] };
+}
+
+interface MockSyncResponse {
+  next_batch: string;
+  rooms: {
+    join: Record<string, MockRoomSync>;
+    invite: Record<string, {
+      invite_state: { events: MockStrippedStateEvent[] };
+    }>;
+    leave: Record<string, MockRoomSync>;
+  };
+}
+
+interface MembershipTransitions {
+  joined: boolean;
+  invited: boolean;
+  leftPosition?: number;
+}
+
+interface SyncWaiter {
+  userId: string;
+  token: string;
+  since: number | undefined;
+  filter: MockSyncFilter;
+  request: IncomingMessage;
+  response: ServerResponse;
+  settled: boolean;
+  timer: NodeJS.Timeout | undefined;
+  cleanup: () => void;
+  resolve: () => void;
 }
 
 interface AuthInfo {
@@ -137,6 +211,8 @@ class MockHomeserverImpl implements MockHomeserver {
   private readonly server: Server;
   private readonly users = new Map<string, UserProfile>();
   private readonly tokens = new Map<string, TokenInfo>();
+  private readonly revokedTokens = new Set<string>();
+  private readonly syncWaiters = new Set<SyncWaiter>();
   private readonly rooms = new Map<string, Room>();
   private readonly aliases = new Map<string, Room>();
   private readonly stream: StreamEntry[] = [];
@@ -363,7 +439,7 @@ class MockHomeserverImpl implements MockHomeserver {
   }
 
   failNext(
-    failure: { status: number; errcode?: string; error?: string } | "close",
+    failure: ForcedFailure | "close",
     options: {
       times?: number;
       match?: (req: { method: string; path: string }) => boolean;
@@ -383,6 +459,22 @@ class MockHomeserverImpl implements MockHomeserver {
     this.failureRules.length = 0;
   }
 
+  revokeToken(token: string): void {
+    this.revokedTokens.add(token);
+    for (const waiter of [...this.syncWaiters]) {
+      if (waiter.token === token) {
+        this.completeSyncWaiter(waiter, {
+          status: 401,
+          body: { errcode: "M_UNKNOWN_TOKEN", error: "Unknown access token." },
+        });
+      }
+    }
+  }
+
+  pendingSyncCount(): number {
+    return this.syncWaiters.size;
+  }
+
   clearRequests(): void {
     this.recordedRequests.length = 0;
   }
@@ -392,6 +484,10 @@ class MockHomeserverImpl implements MockHomeserver {
       return this.closePromise;
     }
     this.closePromise = new Promise<void>((resolve, reject) => {
+      const emptyResponse = emptySyncResponse(this.position);
+      for (const waiter of [...this.syncWaiters]) {
+        this.completeSyncWaiter(waiter, { status: 200, body: emptyResponse });
+      }
       this.server.close((error) => {
         if (error) {
           reject(error);
@@ -471,9 +567,7 @@ class MockHomeserverImpl implements MockHomeserver {
       this.applyState(room, entry.event);
     }
 
-    // Future /sync long-polling hooks belong here: notify awaitable waiters
-    // when an entry with position > their requested position is appended.
-    // The global stream above is the source for both timeline and invite sync.
+    this.notifySyncWaiters();
     return entry;
   }
 
@@ -560,7 +654,7 @@ class MockHomeserverImpl implements MockHomeserver {
     }
 
     try {
-      this.route(request, response, recorded, auth);
+      await this.route(request, response, recorded, auth);
     } catch (error) {
       if (error instanceof HttpError) {
         this.sendError(response, error.status, error.errcode, error.message);
@@ -619,7 +713,7 @@ class MockHomeserverImpl implements MockHomeserver {
     }
     const match = /^Bearer\s+(\S+)\s*$/i.exec(header.trim());
     const token = match?.[1];
-    if (token === undefined) {
+    if (token === undefined || this.revokedTokens.has(token)) {
       return undefined;
     }
     const info = this.tokens.get(token);
@@ -629,12 +723,12 @@ class MockHomeserverImpl implements MockHomeserver {
     return { ...info, token };
   }
 
-  private route(
+  private async route(
     request: IncomingMessage,
     response: ServerResponse,
     recorded: RecordedRequest,
     auth: AuthInfo,
-  ): void {
+  ): Promise<void> {
     let segments: string[];
     try {
       segments = decodePath(recorded.path);
@@ -653,6 +747,10 @@ class MockHomeserverImpl implements MockHomeserver {
     const rest = segments.slice(3);
     const method = request.method ?? "";
 
+    if (method === "GET" && rest.length === 1 && rest[0] === "sync") {
+      await this.sync(request, response, recorded.query, auth);
+      return;
+    }
     if (method === "GET" && rest.length === 2 && rest[0] === "account" && rest[1] === "whoami") {
       this.sendJson(response, 200, {
         user_id: auth.userId,
@@ -744,8 +842,302 @@ class MockHomeserverImpl implements MockHomeserver {
       }
     }
 
-    // This includes /sync intentionally: it is added in a later subtask.
     this.sendError(response, 404, "M_UNRECOGNIZED", "Unrecognized endpoint.");
+  }
+
+  private async sync(
+    request: IncomingMessage,
+    response: ServerResponse,
+    query: Record<string, string>,
+    auth: AuthInfo,
+  ): Promise<void> {
+    const since = parseSyncSince(query.since, this.position);
+    const timeout = parseSyncTimeout(query.timeout);
+    const filter = parseSyncFilter(query.filter);
+    const result = this.buildSync(auth.userId, since, filter);
+    if (timeout === 0 || hasSyncRoomUpdates(result)) {
+      this.sendJson(response, 200, result);
+      return;
+    }
+
+    await new Promise<void>((resolve) => {
+      let waiter: SyncWaiter;
+      const onClose = (): void => this.cancelSyncWaiter(waiter);
+      const onRequestClose = (): void => {
+        // IncomingMessage also emits close after a normally completed request.
+        // Only treat it as a disconnect when the socket/response is actually gone.
+        if (request.aborted || request.socket.destroyed || response.destroyed) {
+          onClose();
+        }
+      };
+      waiter = {
+        userId: auth.userId,
+        token: auth.token,
+        since,
+        filter,
+        request,
+        response,
+        settled: false,
+        timer: undefined,
+        resolve: () => resolve(),
+        cleanup: () => {
+          if (waiter.timer !== undefined) {
+            clearTimeout(waiter.timer);
+          }
+          this.syncWaiters.delete(waiter);
+          request.off("aborted", onClose);
+          request.off("close", onRequestClose);
+          response.off("close", onClose);
+        },
+      };
+      this.syncWaiters.add(waiter);
+      request.on("aborted", onClose);
+      request.on("close", onRequestClose);
+      response.on("close", onClose);
+      waiter.timer = setTimeout(() => {
+        if (waiter.settled) {
+          return;
+        }
+        const latest = this.buildSync(waiter.userId, waiter.since, waiter.filter);
+        this.completeSyncWaiter(waiter, { status: 200, body: latest });
+      }, timeout);
+      if (request.aborted || response.destroyed) {
+        onClose();
+      }
+    });
+  }
+
+  private buildSync(
+    userId: string,
+    since: number | undefined,
+    filter: MockSyncFilter,
+  ): MockSyncResponse {
+    const result = emptySyncResponse(this.position);
+    for (const room of this.rooms.values()) {
+      if (since === undefined) {
+        if (room.members.has(userId)) {
+          result.rooms.join[room.id] = {
+            timeline: this.buildTimeline(
+              room.events,
+              filter.room?.timeline,
+              this.position + 1,
+            ),
+            state: this.buildState(
+              this.currentStateEntries(room),
+              filter.room?.state,
+            ),
+          };
+        } else if (room.invited.has(userId)) {
+          result.rooms.invite[room.id] = this.buildInviteSync(room, userId);
+        }
+        continue;
+      }
+
+      const after = room.events.filter((entry) => entry.position > since);
+      const transitions = this.membershipTransitions(room, userId, since, after);
+      if (room.members.has(userId)) {
+        const timeline = this.buildTimeline(
+          after,
+          filter.room?.timeline,
+          this.position + 1,
+        );
+        // A newly joined room needs its current state, including state that
+        // predates since. Existing rooms only report state changes after since.
+        const stateEntries = transitions.joined
+          ? this.currentStateEntries(room)
+          : after;
+        const state = this.buildState(stateEntries, filter.room?.state);
+        // Membership transitions are updates in their own right and must not
+        // disappear merely because filters empty the corresponding event lists.
+        if (
+          transitions.joined ||
+          timeline.events.length > 0 ||
+          timeline.limited ||
+          state.events.length > 0
+        ) {
+          result.rooms.join[room.id] = { timeline, state };
+        }
+      } else if (room.invited.has(userId)) {
+        if (transitions.invited) {
+          result.rooms.invite[room.id] = this.buildInviteSync(room, userId);
+        }
+      } else if (transitions.leftPosition !== undefined) {
+        const leftPosition = transitions.leftPosition;
+        const leaveEntries = after.filter((entry) => entry.position <= leftPosition);
+        result.rooms.leave[room.id] = {
+          timeline: this.buildTimeline(
+            leaveEntries,
+            filter.room?.timeline,
+            leftPosition + 1,
+          ),
+          state: this.buildState(leaveEntries, filter.room?.state),
+        };
+      }
+    }
+    return result;
+  }
+
+  private buildTimeline(
+    entries: StreamEntry[],
+    filter: MockEventFilter | undefined,
+    emptyPrevBatch: number,
+  ): MockTimeline {
+    const matching = entries.filter((entry) => matchesEventFilter(entry.event, filter));
+    const limit = filter?.limit ?? 10;
+    // Array.slice(-0) would return the whole array, so handle limit zero explicitly.
+    const selected = limit === 0 ? [] : matching.slice(-limit);
+    return {
+      events: selected.map((entry) => toSyncEvent(entry)),
+      limited: matching.length > limit,
+      prev_batch: String(selected[0]?.position ?? emptyPrevBatch),
+    };
+  }
+
+  private buildState(
+    entries: StreamEntry[],
+    filter: MockEventFilter | undefined,
+  ): { events: MatrixEvent[] } {
+    return {
+      events: entries
+        .filter((entry) =>
+          entry.event.state_key !== undefined && matchesEventFilter(entry.event, filter),
+        )
+        .map((entry) => toSyncEvent(entry)),
+    };
+  }
+
+  private currentStateEntries(room: Room): StreamEntry[] {
+    return [...room.state.values()]
+      .flatMap((byKey) => [...byKey.values()])
+      .sort((left, right) => left.position - right.position);
+  }
+
+  private buildInviteSync(
+    room: Room,
+    userId: string,
+  ): MockSyncResponse["rooms"]["invite"][string] {
+    const entries = this.currentStateEntries(room);
+    const ownMember = room.state.get("m.room.member")?.get(userId) ??
+      room.events.findLast((entry) =>
+        entry.event.type === "m.room.member" &&
+        entry.event.state_key === userId &&
+        entry.event.content.membership === "invite"
+      );
+    if (ownMember !== undefined && !entries.includes(ownMember)) {
+      entries.push(ownMember);
+      entries.sort((left, right) => left.position - right.position);
+    }
+    return {
+      invite_state: {
+        events: entries.map((entry) => toStrippedStateEvent(entry)),
+      },
+    };
+  }
+
+  private membershipTransitions(
+    room: Room,
+    userId: string,
+    since: number,
+    after: StreamEntry[],
+  ): MembershipTransitions {
+    let membership = this.membershipAt(room, userId, since);
+    let joined = false;
+    let invited = false;
+    let leftPosition: number | undefined;
+    for (const entry of after) {
+      const event = entry.event;
+      if (event.type !== "m.room.member" || event.state_key !== userId) {
+        continue;
+      }
+      const next = event.content.membership;
+      if (
+        next !== "join" &&
+        next !== "invite" &&
+        next !== "leave" &&
+        next !== "ban"
+      ) {
+        continue;
+      }
+      if (next === "join" && membership !== "join") {
+        joined = true;
+      }
+      if (next === "invite" && membership !== "invite") {
+        invited = true;
+      }
+      if (
+        (next === "leave" || next === "ban") &&
+        membership !== "leave" &&
+        membership !== "ban"
+      ) {
+        leftPosition = entry.position;
+      }
+      membership = next;
+    }
+    return {
+      joined,
+      invited,
+      ...(leftPosition === undefined ? {} : { leftPosition }),
+    };
+  }
+
+  private membershipAt(room: Room, userId: string, since: number): string {
+    let membership = "leave";
+    for (const entry of room.events) {
+      if (entry.position > since) {
+        break;
+      }
+      const event = entry.event;
+      if (event.type !== "m.room.member" || event.state_key !== userId) {
+        continue;
+      }
+      const candidate = event.content.membership;
+      if (
+        candidate === "join" ||
+        candidate === "invite" ||
+        candidate === "leave" ||
+        candidate === "ban"
+      ) {
+        membership = candidate;
+      }
+    }
+    return membership;
+  }
+
+  private notifySyncWaiters(): void {
+    for (const waiter of [...this.syncWaiters]) {
+      if (waiter.settled) {
+        continue;
+      }
+      const result = this.buildSync(waiter.userId, waiter.since, waiter.filter);
+      // Filtered-out and unrelated entries keep the poll pending with its
+      // original since boundary and timer. If nothing relevant arrives, the
+      // timeout returns empty rooms and advances next_batch to this position.
+      if (hasSyncRoomUpdates(result)) {
+        this.completeSyncWaiter(waiter, { status: 200, body: result });
+      }
+    }
+  }
+
+  private completeSyncWaiter(
+    waiter: SyncWaiter,
+    result: { status: number; body: unknown },
+  ): void {
+    if (waiter.settled) {
+      return;
+    }
+    waiter.settled = true;
+    waiter.cleanup();
+    this.sendJson(waiter.response, result.status, result.body);
+    waiter.resolve();
+  }
+
+  private cancelSyncWaiter(waiter: SyncWaiter): void {
+    if (waiter.settled) {
+      return;
+    }
+    waiter.settled = true;
+    waiter.cleanup();
+    waiter.resolve();
   }
 
   private accessRoom(
@@ -867,11 +1259,15 @@ class MockHomeserverImpl implements MockHomeserver {
 
   private sendForcedFailure(
     response: ServerResponse,
-    failure: { status: number; errcode?: string; error?: string },
+    failure: ForcedFailure,
   ): void {
     const errcode = failure.errcode ?? defaultErrcode(failure.status);
     const error = failure.error ?? STATUS_CODES[failure.status] ?? "Forced mock failure.";
-    this.sendError(response, failure.status, errcode, error);
+    this.sendJson(response, failure.status, {
+      errcode,
+      error,
+      ...(failure.retryAfterMs === undefined ? {} : { retry_after_ms: failure.retryAfterMs }),
+    });
   }
 
   private sendError(
@@ -900,6 +1296,172 @@ export async function startMockHomeserver(options: { serverName?: string } = {})
   const homeserver = new MockHomeserverImpl(options.serverName ?? "mock.test");
   await homeserver.listen();
   return homeserver;
+}
+
+function parseSyncSince(value: string | undefined, currentPosition: number): number | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  const match = /^s(0|[1-9]\d*)$/.exec(value);
+  const rawPosition = match?.[1];
+  const position = rawPosition === undefined ? Number.NaN : Number(rawPosition);
+  if (!Number.isSafeInteger(position) || position < 0 || position > currentPosition) {
+    throw new HttpError(
+      400,
+      "M_INVALID_PARAM",
+      "since must be a next_batch token previously returned by this mock.",
+    );
+  }
+  return position;
+}
+
+function parseSyncTimeout(value: string | undefined): number {
+  if (value === undefined) {
+    return 0;
+  }
+  if (!/^(0|[1-9]\d*)$/.test(value)) {
+    throw new HttpError(400, "M_INVALID_PARAM", "timeout must be a non-negative integer.");
+  }
+  const timeout = Number(value);
+  if (!Number.isSafeInteger(timeout) || timeout > 2_147_483_647) {
+    throw new HttpError(400, "M_INVALID_PARAM", "timeout is too large.");
+  }
+  return timeout;
+}
+
+function parseSyncFilter(raw: string | undefined): MockSyncFilter {
+  if (raw === undefined) {
+    return {};
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw) as unknown;
+  } catch {
+    throw new HttpError(400, "M_BAD_JSON", "filter is not valid inline JSON.");
+  }
+  if (!isRecord(parsed)) {
+    throw new HttpError(400, "M_INVALID_PARAM", "filter must be a JSON object.");
+  }
+  if (parsed.room === undefined) {
+    return {};
+  }
+  if (!isRecord(parsed.room)) {
+    throw new HttpError(400, "M_INVALID_PARAM", "filter.room must be an object.");
+  }
+  const timeline = parseMockEventFilter(parsed.room.timeline, "room.timeline");
+  const state = parseMockEventFilter(parsed.room.state, "room.state");
+  return {
+    room: {
+      ...(timeline === undefined ? {} : { timeline }),
+      ...(state === undefined ? {} : { state }),
+    },
+  };
+}
+
+function parseMockEventFilter(
+  value: unknown,
+  path: string,
+): MockEventFilter | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (!isRecord(value)) {
+    throw new HttpError(400, "M_INVALID_PARAM", `${path} must be an object.`);
+  }
+  const types = parseFilterStringArray(value.types, `${path}.types`);
+  const notTypes = parseFilterStringArray(value.not_types, `${path}.not_types`);
+  const senders = parseFilterStringArray(value.senders, `${path}.senders`);
+  const notSenders = parseFilterStringArray(value.not_senders, `${path}.not_senders`);
+  let limit: number | undefined;
+  if (value.limit !== undefined) {
+    if (
+      typeof value.limit !== "number" ||
+      !Number.isSafeInteger(value.limit) ||
+      value.limit < 0
+    ) {
+      throw new HttpError(
+        400,
+        "M_INVALID_PARAM",
+        `${path}.limit must be a non-negative integer.`,
+      );
+    }
+    limit = value.limit;
+  }
+  return {
+    ...(types === undefined ? {} : { types }),
+    ...(notTypes === undefined ? {} : { not_types: notTypes }),
+    ...(senders === undefined ? {} : { senders }),
+    ...(notSenders === undefined ? {} : { not_senders: notSenders }),
+    ...(limit === undefined ? {} : { limit }),
+  };
+}
+
+function parseFilterStringArray(value: unknown, path: string): string[] | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (!Array.isArray(value) || !value.every((item) => typeof item === "string")) {
+    throw new HttpError(400, "M_INVALID_PARAM", `${path} must be an array of strings.`);
+  }
+  return value as string[];
+}
+
+function matchesEventFilter(
+  event: MatrixEvent,
+  filter: MockEventFilter | undefined,
+): boolean {
+  if (filter === undefined) {
+    return true;
+  }
+  if (filter.types !== undefined && !filter.types.some((pattern) =>
+    matchesTypePattern(pattern, event.type)
+  )) {
+    return false;
+  }
+  if (filter.not_types?.some((pattern) => matchesTypePattern(pattern, event.type))) {
+    return false;
+  }
+  if (filter.senders !== undefined && !filter.senders.includes(event.sender)) {
+    return false;
+  }
+  if (filter.not_senders?.includes(event.sender)) {
+    return false;
+  }
+  return true;
+}
+
+function matchesTypePattern(pattern: string, type: string): boolean {
+  return pattern.endsWith("*")
+    ? type.startsWith(pattern.slice(0, -1))
+    : pattern === type;
+}
+
+function toSyncEvent(entry: StreamEntry): MatrixEvent {
+  const event = cloneEvent(entry.event);
+  delete event.room_id;
+  return event;
+}
+
+function toStrippedStateEvent(entry: StreamEntry): MockStrippedStateEvent {
+  return {
+    type: entry.event.type,
+    state_key: entry.event.state_key ?? "",
+    sender: entry.event.sender,
+    content: structuredClone(entry.event.content),
+  };
+}
+
+function emptySyncResponse(position: number): MockSyncResponse {
+  return {
+    next_batch: `s${position}`,
+    rooms: { join: {}, invite: {}, leave: {} },
+  };
+}
+
+function hasSyncRoomUpdates(response: MockSyncResponse): boolean {
+  return Object.keys(response.rooms.join).length > 0 ||
+    Object.keys(response.rooms.invite).length > 0 ||
+    Object.keys(response.rooms.leave).length > 0;
 }
 
 function decodePath(path: string): string[] {
@@ -958,6 +1520,9 @@ function defaultErrcode(status: number): string {
   }
   if (status === 404) {
     return "M_NOT_FOUND";
+  }
+  if (status === 429) {
+    return "M_LIMIT_EXCEEDED";
   }
   return "M_UNKNOWN";
 }

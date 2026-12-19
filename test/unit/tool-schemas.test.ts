@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { DEFAULT_MAX_TEXT_LENGTH } from "../../src/core/message-content.js";
+import { matrixAttachInputSchema } from "../../src/tools/attach.js";
+import { matrixDetachInputSchema } from "../../src/tools/detach.js";
+import { matrixInboxInputSchema } from "../../src/tools/inbox.js";
 import {
   DEFAULT_READ_LIMIT,
   MAX_READ_LIMIT,
@@ -52,5 +55,13 @@ describe("room tool input schemas", () => {
       text: "hello",
       reply_to: "not-an-event",
     }).success).toBe(false);
+  });
+
+  it("validates attachment room IDs and strict empty inbox input", () => {
+    expect(matrixAttachInputSchema.safeParse({ room_id: "!room:test" }).success).toBe(true);
+    expect(matrixAttachInputSchema.safeParse({ room_id: "#room:test" }).success).toBe(false);
+    expect(matrixDetachInputSchema.safeParse({ room_id: "!room:test", extra: true }).success).toBe(false);
+    expect(matrixInboxInputSchema.safeParse({}).success).toBe(true);
+    expect(matrixInboxInputSchema.safeParse({ room_id: "!room:test" }).success).toBe(false);
   });
 });

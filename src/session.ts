@@ -1,15 +1,11 @@
 import { isMatrixUserId, type Config } from "./config.js";
+import { Inbox } from "./core/inbox.js";
+import type { EventSourceState } from "./events/source.js";
 import { redact } from "./log.js";
 import type { MatrixClient } from "./matrix/types.js";
 
-/** States owned by the sync worker; the initial server only uses not_started. */
-export type SyncState =
-  | "not_started"
-  | "starting"
-  | "running"
-  | "stopped"
-  | "unauthorized"
-  | "failed";
+/** Backwards-compatible name for the state owned by the event source. */
+export type SyncState = EventSourceState;
 
 export interface AttachedRoom {
   name?: string;
@@ -86,6 +82,11 @@ export class RoomDetailsCache {
     return this.entries.size;
   }
 
+  /** Invalidate one room after a membership change. */
+  invalidate(roomId: string): void {
+    this.entries.delete(roomId);
+  }
+
   clear(): void {
     this.entries.clear();
   }
@@ -118,6 +119,7 @@ export interface SessionInit {
   startupError?: string;
   startupPromise?: Promise<void>;
   roomDetailsCache?: RoomDetailsCache;
+  inbox?: Inbox;
 }
 
 /** An error that can be returned directly as a tool error result. */
@@ -173,6 +175,7 @@ export class Session {
   startupError?: string;
   startupPromise?: Promise<void>;
   readonly roomDetailsCache: RoomDetailsCache;
+  readonly inbox: Inbox;
   private readonly sentEventIds = new Set<string>();
 
   constructor(init: SessionInit = {}) {
@@ -194,6 +197,7 @@ export class Session {
     this.startupError = init.startupError;
     this.startupPromise = init.startupPromise;
     this.roomDetailsCache = init.roomDetailsCache ?? new RoomDetailsCache();
+    this.inbox = init.inbox ?? new Inbox(this.config?.inboxLimit);
   }
 
   /** Remember an event sent by this instance, evicting the oldest IDs first. */

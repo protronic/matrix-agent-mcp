@@ -29,3 +29,9 @@ Der Server gehört zum Matrix-Chat von OpenCloud bei protronic
 - `MATRIX_ALLOWED_SENDERS` (optional; Matrix-IDs durch Komma getrennt)
 - `MATRIX_SESSION_PREFIX` (optional; `0`, `false`, `off` schalten den sichtbaren Vorsatz beim Senden
   ab, wirksam ab einer späteren Teilaufgabe)
+- `MATRIX_SYNC_TIMEOUT_MS` (optional; Long-Poll-Zeitout, Standard `30000`)
+- `MATRIX_SYNC_BACKOFF_MIN_MS` und `MATRIX_SYNC_BACKOFF_MAX_MS` (optional; Wartezeit nach Sync-Fehlern,
+  Standard `1000` beziehungsweise `60000`)
+- `MATRIX_RATE_LIMIT_PER_MINUTE` (optional; Delivery-Limit je Absender, Standard `10`)
+- `MATRIX_MAX_DELIVERED_LENGTH` (optional; Kürzungsgrenze für gelieferte Nachrichten, Standard `4000`)
+- `MATRIX_INBOX_LIMIT` (optional; maximale Zahl wartender Inbox-Einträge, Standard `50`)

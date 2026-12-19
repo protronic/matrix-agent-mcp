@@ -7,6 +7,7 @@ import {
   type Session,
   type SyncState,
 } from "../session.js";
+import { SYNC_UNAUTHORIZED_MESSAGE } from "./matrix-errors.js";
 import { errorResult, textResult } from "./results.js";
 import type { ToolContext, ToolDefinition, ToolResult } from "./types.js";
 
@@ -24,6 +25,8 @@ export interface MatrixStatusData {
   syncState: SyncState;
   syncStateDetail?: string;
   connectedRooms: StatusRoom[];
+  inboxCount: number;
+  /** Reserved for the later push subtask; currently always false. */
   pushPossible: boolean;
   pushHint: string;
   error?: string;
@@ -31,11 +34,10 @@ export interface MatrixStatusData {
 
 const syncStates = [
   "not_started",
-  "starting",
   "running",
-  "stopped",
+  "backoff",
   "unauthorized",
-  "failed",
+  "stopped",
 ] as const;
 
 export const matrixStatusInputSchema = z.object({}).strict();
@@ -51,6 +53,7 @@ export const matrixStatusOutputSchema = z.object({
   connectedRooms: z.array(
     z.object({ roomId: z.string(), name: z.string().optional() }),
   ),
+  inboxCount: z.number().int().nonnegative(),
   pushPossible: z.boolean(),
   pushHint: z.string(),
   error: z.string().optional(),
@@ -65,11 +68,11 @@ function roomsOf(session: Session): StatusRoom[] {
 
 function pushHint(sessionName: string | null, startingFailed: boolean): string {
   if (startingFailed) {
-    return "Push is unavailable until Matrix startup succeeds.";
+    return "Matrix startup must succeed before delivery; push notifications are not implemented yet.";
   }
   return sessionName
-    ? "A session address is configured; push delivery starts with the sync worker."
-    : "Set MATRIX_SESSION_NAME to enable a session address for push.";
+    ? "Delivered messages wait in matrix_inbox; push notifications are not implemented yet."
+    : "Set MATRIX_SESSION_NAME to enable message delivery; poll matrix_inbox. Push notifications are not implemented yet.";
 }
 
 /** Build the structured success view from a verified ready snapshot. */
@@ -89,7 +92,8 @@ export function statusDataForReady(
       ? {}
       : { syncStateDetail: session.syncStateDetail }),
     connectedRooms: roomsOf(session),
-    pushPossible: Boolean(sessionName && ready.address),
+    inboxCount: session.inbox.size,
+    pushPossible: false,
     pushHint: pushHint(sessionName, false),
   };
 }
@@ -114,6 +118,7 @@ export function statusDataForError(
       ? {}
       : { syncStateDetail: session.syncStateDetail }),
     connectedRooms: roomsOf(session),
+    inboxCount: session.inbox.size,
     pushPossible: false,
     pushHint: pushHint(sessionName, true),
     error: reason,
@@ -121,7 +126,18 @@ export function statusDataForError(
 }
 
 function syncStateLabel(state: SyncState): string {
-  return state.replaceAll("_", " ");
+  switch (state) {
+    case "not_started":
+      return "not started";
+    case "running":
+      return "running";
+    case "backoff":
+      return "waiting after error (backoff)";
+    case "unauthorized":
+      return "unauthorized (access token rejected)";
+    case "stopped":
+      return "stopped";
+  }
 }
 
 /** Format the stable, human-readable representation used in content[0]. */
@@ -140,9 +156,13 @@ export function formatMatrixStatus(data: MatrixStatusData): string {
     `Allowed senders: ${data.allowedSenders.length > 0 ? data.allowedSenders.join(", ") : "none"}`,
     `Sync state: ${syncStateLabel(data.syncState)}${data.syncStateDetail ? ` (${data.syncStateDetail})` : ""}`,
     `Connected rooms: ${data.connectedRooms.length > 0 ? data.connectedRooms.map((room) => room.name ? `${room.roomId} (${room.name})` : room.roomId).join(", ") : "none"}`,
+    `Inbox entries waiting: ${data.inboxCount}`,
     `Push possible: ${data.pushPossible ? "yes" : "no"}`,
     `Push hint: ${data.pushHint}`,
   );
+  if (data.syncState === "unauthorized") {
+    lines.push(`Sync warning: ${SYNC_UNAUTHORIZED_MESSAGE}`);
+  }
   return lines.join("\n");
 }
 
@@ -156,11 +176,18 @@ export async function handleMatrixStatus(
   try {
     const ready = await ctx.session.ready(ctx.signal);
     const data = statusDataForReady(ready, ctx.session);
-    return textResult(
-      formatMatrixStatus(data),
-      data as unknown as Record<string, unknown>,
-      secrets,
-    );
+    const result = data.syncState === "unauthorized"
+      ? errorResult(
+          formatMatrixStatus(data),
+          data as unknown as Record<string, unknown>,
+          secrets,
+        )
+      : textResult(
+          formatMatrixStatus(data),
+          data as unknown as Record<string, unknown>,
+          secrets,
+        );
+    return result;
   } catch (error) {
     const reason = ctx.session.startupError ??
       (error instanceof SessionNotReadyError ? error.reason : errorText(error));
@@ -178,8 +205,9 @@ export async function handleMatrixStatus(
 export const matrixStatusTool: ToolDefinition<Record<string, never>> = {
   name: "matrix_status",
   description:
-    "Show Matrix connection, session addressing, sender allow-list, sync state, connected rooms, and push availability. Never returns the access token.",
+    "Show Matrix connection, session addressing, sender allow-list, sync state, attached rooms, and waiting inbox count. Never returns the access token.",
   inputSchema: matrixStatusInputSchema,
   outputSchema: matrixStatusOutputSchema,
+  requiresHomeserver: false,
   handler: handleMatrixStatus,
 };

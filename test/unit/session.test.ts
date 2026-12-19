@@ -117,6 +117,39 @@ describe("per-session tool state", () => {
     expect(second.roomDetailsCache.get("!room:test")).toBeUndefined();
   });
 
+  it("owns an independent inbox and applies the configured bound at construction", () => {
+    const first = new Session();
+    const second = new Session();
+    expect(first.inbox).not.toBe(second.inbox);
+    const entry = {
+      room_id: "!room:test",
+      room_name: "Room",
+      sender: "@alice:test",
+      sender_name: "Alice",
+      event_id: "$first",
+      timestamp: 1,
+      text: "hello",
+    };
+    first.inbox.add(entry);
+    expect(first.inbox.size).toBe(1);
+    expect(second.inbox.size).toBe(0);
+
+    const limited = new Session({ config: { ...config("work"), inboxLimit: 1 } });
+    limited.inbox.add(entry);
+    limited.inbox.add({ ...entry, event_id: "$second" });
+    expect(limited.inbox.size).toBe(1);
+    expect(limited.inbox.dropped).toBe(1);
+  });
+
+  it("invalidates only the requested room details", () => {
+    const cache = new RoomDetailsCache();
+    cache.set("!a:test", { name: "A", members: {} });
+    cache.set("!b:test", { name: "B", members: {} });
+    cache.invalidate("!a:test");
+    expect(cache.get("!a:test")).toBeUndefined();
+    expect(cache.get("!b:test")?.name).toBe("B");
+  });
+
   it("expires room details at the TTL", () => {
     let now = 1000;
     const cache = new RoomDetailsCache(50, 2, () => now);

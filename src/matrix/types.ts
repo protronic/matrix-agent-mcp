@@ -139,6 +139,7 @@ export interface StrippedStateEvent {
 export interface MatrixErrorBody {
   errcode: string;
   error?: string;
+  retry_after_ms?: number;
 }
 
 /** Matrix client implemented in src/matrix/client.ts. */

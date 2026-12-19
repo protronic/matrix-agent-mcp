@@ -73,6 +73,11 @@ export async function handleMatrixSend(
       throw new Error("Homeserver returned an empty event ID");
     }
     ctx.session.rememberSentEvent(response.event_id);
+    ctx.session.inbox.removeAnswered({
+      roomId: args.room_id,
+      ...(args.reply_to === undefined ? {} : { replyTo: args.reply_to }),
+      ...(args.thread_id === undefined ? {} : { threadId: args.thread_id }),
+    });
     const data: MatrixSendData = {
       event_id: response.event_id,
       room_id: args.room_id,

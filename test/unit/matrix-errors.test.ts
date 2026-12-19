@@ -85,6 +85,12 @@ describe("Matrix tool error text", () => {
       accessToken: TOKEN,
       allowedSenders: [],
       sessionPrefix: true,
+      syncTimeoutMs: 30_000,
+      syncBackoffMinMs: 1_000,
+      syncBackoffMaxMs: 60_000,
+      rateLimitPerMinute: 10,
+      maxDeliveredLength: 4000,
+      inboxLimit: 50,
     };
     const session = new Session({
       config,

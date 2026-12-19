@@ -156,6 +156,9 @@ describe("built MCP stdio server", () => {
     const status = listed.tools.find((tool) => tool.name === "matrix_status");
 
     expect(listed.tools.map((tool) => tool.name).sort()).toEqual([
+      "matrix_attach",
+      "matrix_detach",
+      "matrix_inbox",
       "matrix_read",
       "matrix_rooms",
       "matrix_send",
@@ -172,10 +175,10 @@ describe("built MCP stdio server", () => {
     await assertTokenHygiene(running, TOKEN, { whoami: "present" });
   });
 
-  it("reports the authenticated account, session address, senders, and initial state", async () => {
+  it("reports the authenticated account, session address, senders, and running sync", async () => {
     const running = await startClient(matrixEnv({ MATRIX_SESSION_NAME: "web1" }));
 
-    const result = await callStatus(running);
+    const result = await callStatusForState(running, "running");
     const text = textOf(result);
 
     expect(result.isError).not.toBe(true);
@@ -183,18 +186,20 @@ describe("built MCP stdio server", () => {
     expect(text).toContain("Address: @claude-web1");
     expect(text).toContain(`Homeserver: ${homeserver.baseUrl}`);
     expect(text).toContain("Allowed senders: @alice:mock.test, @bob:mock.test");
-    expect(text).toContain("Sync state: not started");
+    expect(text).toContain("Sync state: running");
     expect(text).toContain("Connected rooms: none");
-    expect(text).toContain("Push possible: yes");
+    expect(text).toContain("Inbox entries waiting: 0");
+    expect(text).toContain("Push possible: no");
     expect(result.structuredContent).toMatchObject({
       homeserver: homeserver.baseUrl,
       userId: USER_ID,
       sessionName: "web1",
       address: "@claude-web1",
       allowedSenders: ["@alice:mock.test", "@bob:mock.test"],
-      syncState: "not_started",
+      syncState: "running",
       connectedRooms: [],
-      pushPossible: true,
+      inboxCount: 0,
+      pushPossible: false,
     });
     await assertTokenHygiene(running, TOKEN, { whoami: "present" });
   });
@@ -214,7 +219,7 @@ describe("built MCP stdio server", () => {
       userId: OTHER_USER_ID,
       sessionName: "ops-2",
       address: "@mistral-ops-2",
-      pushPossible: true,
+      pushPossible: false,
     });
     await assertTokenHygiene(running, OTHER_TOKEN, { whoami: "present" });
   });
@@ -557,6 +562,20 @@ async function callTool(
 
 async function callStatus(running: RunningClient): Promise<ToolResultView> {
   return await callTool(running, "matrix_status", {});
+}
+
+async function callStatusForState(
+  running: RunningClient,
+  state: string,
+): Promise<ToolResultView> {
+  const deadline = Date.now() + PROCESS_EXIT_TIMEOUT_MS;
+  let result = await callStatus(running);
+  while (result.structuredContent?.syncState !== state && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    result = await callStatus(running);
+  }
+  expect(result.structuredContent?.syncState).toBe(state);
+  return result;
 }
 
 function textOf(result: ToolResultView): string {

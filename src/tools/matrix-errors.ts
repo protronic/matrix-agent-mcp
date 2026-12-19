@@ -18,6 +18,10 @@ export interface ToolErrorOptions {
   action?: string;
 }
 
+export const SYNC_UNAUTHORIZED_MESSAGE =
+  "The homeserver rejected the access token (HTTP 401); the Matrix sync has stopped. " +
+  "Provide a valid MATRIX_ACCESS_TOKEN and restart.";
+
 function secretsFor(session: Session): readonly string[] {
   const token = session.config?.accessToken;
   return token ? [token] : [];
@@ -136,6 +140,9 @@ export function toolErrorResult(
     (error instanceof SessionNotReadyError ? error.reason : undefined);
   if (startupReason !== undefined) {
     return errorResult(formatSessionNotReady(startupReason, secrets), undefined, secrets);
+  }
+  if (ctx.session.syncState === "unauthorized") {
+    return errorResult(SYNC_UNAUTHORIZED_MESSAGE, undefined, secrets);
   }
   if (error instanceof MatrixError) {
     return errorResult(
